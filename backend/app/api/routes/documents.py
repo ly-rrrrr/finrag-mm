@@ -1,0 +1,177 @@
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
+from loguru import logger
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.api.deps import DB, CurrentUser, get_owned_kb
+from app.core.config import get_settings
+from app.models import Document, DocumentStatus, IngestJob, JobStatus, User, utcnow
+from app.schemas import DocumentOut, IngestJobOut
+from app.services import tasks_client, vector_store
+from app.services.storage import UploadTooLarge, save_upload
+
+router = APIRouter(tags=["documents"])
+
+
+def _to_out(doc: Document) -> DocumentOut:
+    out = DocumentOut.model_validate(doc)
+    if doc.jobs:
+        out.latest_job = IngestJobOut.model_validate(max(doc.jobs, key=lambda j: j.id))
+    return out
+
+
+async def _get_owned_doc(db: AsyncSession, doc_id: int, user: User) -> Document:
+    # populate_existing：Worker 在另一个进程里更新了状态，这里要读到最新值而不是会话缓存
+    doc = await db.scalar(
+        select(Document)
+        .where(Document.id == doc_id)
+        .options(selectinload(Document.jobs))
+        .execution_options(populate_existing=True)
+    )
+    if doc is None:
+        raise HTTPException(status_code=404, detail="文档不存在")
+    await get_owned_kb(db, doc.kb_id, user)
+    return doc
+
+
+async def _start_job(db: AsyncSession, doc: Document) -> IngestJob:
+    job = IngestJob(document_id=doc.id)
+    db.add(job)
+    doc.status = DocumentStatus.pending
+    await db.commit()
+    try:
+        job.celery_task_id = tasks_client.enqueue_ingest(job.id)
+    except Exception as exc:  # noqa: BLE001 - broker 不可用时把任务标记失败，而不是留一个永远 queued 的任务
+        logger.exception("投递入库任务失败")
+        job.status = JobStatus.failed
+        job.message = f"任务投递失败: {exc}"[:2000]
+        job.finished_at = utcnow()
+        doc.status = DocumentStatus.failed
+    await db.commit()
+    return job
+
+
+@router.get("/knowledge-bases/{kb_id}/documents", response_model=list[DocumentOut])
+async def list_documents(kb_id: int, db: DB, user: CurrentUser) -> list[DocumentOut]:
+    await get_owned_kb(db, kb_id, user)
+    docs = await db.scalars(
+        select(Document)
+        .where(Document.kb_id == kb_id)
+        .options(selectinload(Document.jobs))
+        .order_by(Document.id.desc())
+    )
+    return [_to_out(d) for d in docs]
+
+
+@router.post(
+    "/knowledge-bases/{kb_id}/documents", response_model=DocumentOut, status_code=status.HTTP_201_CREATED
+)
+async def upload_document(kb_id: int, file: UploadFile, db: DB, user: CurrentUser) -> DocumentOut:
+    await get_owned_kb(db, kb_id, user)
+    settings = get_settings()
+    filename = Path(file.filename or "").name
+    suffix = Path(filename).suffix.lower()
+    if suffix not in settings.allowed_extensions:
+        raise HTTPException(status_code=415, detail=f"不支持的文件类型: {suffix or '无扩展名'}")
+
+    try:
+        path, size, sha256 = await save_upload(file, kb_id)
+    except UploadTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
+
+    # 同一知识库内按内容去重：文件名不同但内容相同也视为重复
+    existing = await db.scalar(select(Document).where(Document.kb_id == kb_id, Document.sha256 == sha256))
+    if existing is not None:
+        path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail=f"知识库中已有相同内容的文件：{existing.filename}")
+
+    doc = Document(
+        kb_id=kb_id,
+        filename=filename,
+        storage_path=str(path),
+        file_type=suffix.lstrip("."),
+        file_size=size,
+        sha256=sha256,
+    )
+    db.add(doc)
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail="知识库中已有相同内容的文件") from None
+    await _start_job(db, doc)
+    return _to_out(await _get_owned_doc(db, doc.id, user))
+
+
+@router.get("/documents/{doc_id}", response_model=DocumentOut)
+async def get_document(doc_id: int, db: DB, user: CurrentUser) -> DocumentOut:
+    return _to_out(await _get_owned_doc(db, doc_id, user))
+
+
+@router.post("/documents/{doc_id}/reingest", response_model=DocumentOut)
+async def reingest_document(doc_id: int, db: DB, user: CurrentUser) -> DocumentOut:
+    """重新入库：用于失败、取消后重试，或换了解析配置后重建。"""
+    doc = await _get_owned_doc(db, doc_id, user)
+    if any(not j.status.is_finished for j in doc.jobs):
+        raise HTTPException(status_code=409, detail="该文档已有进行中的入库任务")
+    await _start_job(db, doc)
+    return _to_out(await _get_owned_doc(db, doc_id, user))
+
+
+@router.delete("/documents/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_document(doc_id: int, db: DB, user: CurrentUser) -> None:
+    doc = await _get_owned_doc(db, doc_id, user)
+    if any(not j.status.is_finished for j in doc.jobs):
+        raise HTTPException(status_code=409, detail="请先取消进行中的入库任务")
+    kb_id, path = doc.kb_id, Path(doc.storage_path)
+    await db.delete(doc)
+    await db.commit()
+    try:
+        await run_in_threadpool(vector_store.delete_document, kb_id, doc_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"删除文档向量失败 doc={doc_id}: {exc}")
+    path.unlink(missing_ok=True)
+
+
+async def _get_owned_job(db: AsyncSession, job_id: int, user: User) -> IngestJob:
+    job = await db.get(IngestJob, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    await _get_owned_doc(db, job.document_id, user)
+    return job
+
+
+@router.get("/jobs/{job_id}", response_model=IngestJobOut)
+async def get_job(job_id: int, db: DB, user: CurrentUser) -> IngestJob:
+    return await _get_owned_job(db, job_id, user)
+
+
+@router.post("/jobs/{job_id}/cancel", response_model=IngestJobOut)
+async def cancel_job(job_id: int, db: DB, user: CurrentUser) -> IngestJob:
+    """取消入库任务。
+
+    - 排队中：直接撤销 Celery 任务并标记为已取消；
+    - 运行中：只设置取消标记，流水线在下一次进度上报时退出并清理已写入的向量。
+    """
+    job = await _get_owned_job(db, job_id, user)
+    if job.status.is_finished:
+        raise HTTPException(status_code=409, detail=f"任务已结束（{job.status.value}），无法取消")
+    job.cancel_requested = True
+    if job.status == JobStatus.queued:
+        tasks_client.revoke(job.celery_task_id)
+        job.status = JobStatus.cancelled
+        job.message = "已取消"
+        job.finished_at = utcnow()
+        doc = await db.get(Document, job.document_id)
+        doc.status = DocumentStatus.cancelled
+    else:
+        job.message = "正在取消…"
+    await db.commit()
+    await db.refresh(job)
+    return job

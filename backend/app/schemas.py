@@ -1,0 +1,66 @@
+from datetime import datetime
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.models import DocumentStatus, JobStatus
+
+
+class ORMModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class UserOut(ORMModel):
+    id: int
+    username: str
+    is_admin: bool
+
+
+class KnowledgeBaseCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    description: str | None = None
+    config: dict = Field(default_factory=dict)
+
+
+class KnowledgeBaseUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    description: str | None = None
+
+
+class KnowledgeBaseOut(ORMModel):
+    id: int
+    name: str
+    description: str | None
+    config: dict
+    created_at: datetime
+    document_count: int = 0
+
+
+class IngestJobOut(ORMModel):
+    id: int
+    document_id: int
+    status: JobStatus
+    stage: str | None
+    progress: float
+    message: str | None
+    cancel_requested: bool
+    stats: dict
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+class DocumentOut(ORMModel):
+    id: int
+    kb_id: int
+    filename: str
+    file_type: str
+    file_size: int
+    status: DocumentStatus
+    chunk_count: int
+    page_count: int | None
+    created_at: datetime
+    latest_job: IngestJobOut | None = None

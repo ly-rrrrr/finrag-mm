@@ -1,0 +1,127 @@
+"""入库流水线框架：阶段化执行、进度上报、协作式取消。
+
+每个阶段是一个函数 ``stage(ctx)``。阶段内部在循环里调用 ``ctx.report()`` 上报进度，
+``report`` 同时检查取消标记：用户点了“取消”后，下一次 ``report`` 会抛出 ``JobCancelled``，
+流水线据此清理已写入的向量并把任务标记为 cancelled。
+
+M1 只有一个校验阶段，解析 / 切块 / 向量化在 M2 接入。
+"""
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from loguru import logger
+from sqlalchemy.orm import Session
+
+from app.models import Document, DocumentStatus, IngestJob, JobStatus, utcnow
+from app.services import vector_store
+
+
+class JobCancelled(Exception):
+    pass
+
+
+@dataclass
+class IngestContext:
+    session: Session
+    job: IngestJob
+    document: Document
+    stats: dict = field(default_factory=dict)
+    # 阶段在总进度中的区间 [start, end)
+    _span: tuple[float, float] = (0.0, 1.0)
+
+    def check_cancelled(self) -> None:
+        self.session.refresh(self.job, attribute_names=["cancel_requested"])
+        if self.job.cancel_requested:
+            raise JobCancelled()
+
+    def report(self, fraction: float, message: str | None = None) -> None:
+        """上报当前阶段内的进度（0~1），并检查是否被取消。"""
+        start, end = self._span
+        self.job.progress = round(start + (end - start) * max(0.0, min(1.0, fraction)), 4)
+        if message is not None:
+            self.job.message = message
+        self.session.commit()
+        self.check_cancelled()
+
+
+Stage = tuple[str, float, Callable[[IngestContext], None]]  # (名称, 权重, 函数)
+
+
+def validate_file(ctx: IngestContext) -> None:
+    path = Path(ctx.document.storage_path)
+    if not path.exists():
+        raise FileNotFoundError(f"文件不存在: {path}")
+    ctx.report(1.0, "文件校验通过")
+
+
+DEFAULT_STAGES: list[Stage] = [
+    ("validate", 1.0, validate_file),
+]
+
+
+def run_pipeline(session: Session, job_id: int, stages: list[Stage] | None = None) -> JobStatus:
+    stages = stages or DEFAULT_STAGES
+    job = session.get(IngestJob, job_id)
+    if job is None:
+        raise ValueError(f"任务不存在: {job_id}")
+    document = job.document
+    if job.cancel_requested:
+        _finish(session, job, document, JobStatus.cancelled, "任务在开始前已取消")
+        return job.status
+
+    job.status = JobStatus.running
+    job.started_at = utcnow()
+    document.status = DocumentStatus.processing
+    session.commit()
+
+    ctx = IngestContext(session=session, job=job, document=document)
+    total = sum(weight for _, weight, _ in stages) or 1.0
+    done = 0.0
+    try:
+        for name, weight, fn in stages:
+            ctx._span = (done / total, (done + weight) / total)
+            job.stage = name
+            session.commit()
+            ctx.check_cancelled()
+            t0 = time.perf_counter()
+            fn(ctx)
+            ctx.stats[f"{name}_sec"] = round(time.perf_counter() - t0, 3)
+            done += weight
+        job.stats = ctx.stats
+        _finish(session, job, document, JobStatus.succeeded, "入库完成")
+    except JobCancelled:
+        session.rollback()
+        _cleanup_vectors(document)
+        job.stats = ctx.stats
+        _finish(session, job, document, JobStatus.cancelled, "已取消")
+    except Exception as exc:  # noqa: BLE001 - 任何失败都要落库，方便前端展示
+        logger.exception(f"入库失败 job={job_id}")
+        session.rollback()
+        _cleanup_vectors(document)
+        job.stats = ctx.stats
+        _finish(session, job, document, JobStatus.failed, f"{type(exc).__name__}: {exc}"[:2000])
+    return job.status
+
+
+def _cleanup_vectors(document: Document) -> None:
+    try:
+        vector_store.delete_document(document.kb_id, document.id)
+    except Exception as exc:  # noqa: BLE001 - 清理失败不影响任务状态落库
+        logger.warning(f"清理向量失败 doc={document.id}: {exc}")
+
+
+def _finish(session: Session, job: IngestJob, document: Document, status: JobStatus, message: str) -> None:
+    job.status = status
+    job.message = message
+    job.finished_at = utcnow()
+    if status == JobStatus.succeeded:
+        job.progress = 1.0
+    document.status = {
+        JobStatus.succeeded: DocumentStatus.completed,
+        JobStatus.failed: DocumentStatus.failed,
+        JobStatus.cancelled: DocumentStatus.cancelled,
+    }[status]
+    session.commit()

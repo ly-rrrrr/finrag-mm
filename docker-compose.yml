@@ -1,0 +1,80 @@
+# 一键启动：docker compose up -d --build
+# 访问 http://localhost:8080 ，默认账号见 .env（ADMIN_USERNAME / ADMIN_PASSWORD）
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgresql+asyncpg://finrag:${POSTGRES_PASSWORD:-finrag}@postgres:5432/finrag
+  DATABASE_URL_SYNC: postgresql+psycopg://finrag:${POSTGRES_PASSWORD:-finrag}@postgres:5432/finrag
+  REDIS_URL: redis://redis:6379/0
+  QDRANT_URL: http://qdrant:6333
+  JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置至少 32 位的 JWT_SECRET}
+  ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+  UPLOAD_DIR: /data/uploads
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: finrag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-finrag}
+      POSTGRES_DB: finrag
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finrag -d finrag"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    volumes:
+      - qdrant:/qdrant/storage
+    ports:
+      - "127.0.0.1:6333:6333"
+
+  backend:
+    build: ./backend
+    environment: *backend-env
+    volumes:
+      - uploads:/data/uploads
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      qdrant: { condition: service_started }
+
+  worker:
+    build: ./backend
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=${WORKER_CONCURRENCY:-2}
+    environment: *backend-env
+    volumes:
+      - uploads:/data/uploads
+    # M2 接入本机 MinerU 时通过 host.docker.internal 访问宿主机服务
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      backend: { condition: service_started }
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  qdrant:
+  uploads:
