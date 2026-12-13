@@ -41,3 +41,35 @@ export interface KbDocument {
   created_at: string
   latest_job: IngestJob | null
 }
+
+export interface Citation {
+  index: number
+  chunk_id: number
+  parent_id: number | null
+  document_id: number
+  filename: string
+  heading: string | null
+  source_type: 'text' | 'table' | 'image'
+  page_start: number | null
+  page_end: number | null
+  content: string
+  context: string
+  score: number
+}
+
+export interface Conversation {
+  id: number
+  kb_id: number
+  title: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ChatMessage {
+  id: number
+  role: 'user' | 'assistant'
+  content: string
+  citations: Citation[]
+  stats: Record<string, number | string>
+  created_at: string
+}

@@ -14,6 +14,8 @@ os.environ.update(
     ADMIN_USERNAME="admin",
     ADMIN_PASSWORD="admin-pass",
     REDIS_URL="redis://127.0.0.1:1/0",
+    LLM_API_KEY="test-key",
+    EMBEDDING_DIM="64",
 )
 
 import httpx  # noqa: E402
@@ -34,7 +36,18 @@ def _db():
 
 
 @pytest.fixture(autouse=True)
+def memory_qdrant(monkeypatch):
+    """每个测试一个进程内的 Qdrant（local mode），支持稀疏向量与 RRF 融合，行为与服务端一致。"""
+    from qdrant_client import QdrantClient
+
+    client = QdrantClient(":memory:")
+    monkeypatch.setattr(vector_store, "get_client", lambda: client)
+    return client
+
+
+@pytest.fixture
 def fake_vector_store(monkeypatch):
+    """只记录调用、不真正操作向量库，用于断言删除逻辑。"""
     calls: list[tuple] = []
     monkeypatch.setattr(
         vector_store,
@@ -44,7 +57,6 @@ def fake_vector_store(monkeypatch):
     monkeypatch.setattr(
         vector_store, "drop_collection", lambda kb_id, client=None: calls.append(("drop_collection", kb_id))
     )
-    monkeypatch.setattr(vector_store, "healthy", lambda client=None: False)
     return calls
 
 
@@ -77,3 +89,12 @@ async def auth_client(client):
     resp = await client.post("/api/auth/login", data={"username": "admin", "password": "admin-pass"})
     client.headers["Authorization"] = f"Bearer {resp.json()['access_token']}"
     return client
+
+
+@pytest.fixture
+def fake_llm(monkeypatch):
+    from tests.fakes import FakeLLM
+
+    fake = FakeLLM()
+    fake.install(monkeypatch)
+    return fake

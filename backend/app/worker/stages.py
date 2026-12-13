@@ -1,0 +1,210 @@
+"""入库阶段：校验 → 解析 → 图片描述 → 切块 → 向量化 → 写索引。
+
+每个阶段都在循环里调用 ``ctx.report()``，因此任意阶段都能在几秒内响应"取消"。
+"""
+
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
+
+from loguru import logger
+from sqlalchemy import delete, select
+
+from app.core.config import get_settings
+from app.ingest.chunking import build_chunks, embedding_text
+from app.ingest.parsers import Block, ParsedDocument, parse_file
+from app.models import Chunk, ImageCaption
+from app.services import llm, sparse, vector_store
+from app.worker.pipeline import IngestContext, Stage, validate_file
+
+
+def parse_stage(ctx: IngestContext) -> None:
+    doc = ctx.document
+    parsed = parse_file(Path(doc.storage_path), doc.file_type, progress=lambda f: ctx.report(f, "解析文档"))
+    ctx.data["parsed"] = parsed
+    doc.page_count = parsed.page_count
+    ctx.stats.update(
+        pages=parsed.page_count,
+        blocks=len(parsed.blocks),
+        tables=sum(b.kind == "table" for b in parsed.blocks),
+        **parsed.stats,
+    )
+    ctx.report(1.0, f"解析完成：{len(parsed.blocks)} 个内容块")
+
+
+def _keep_image(block: Block) -> bool:
+    s = get_settings()
+    img = block.image
+    if img is None:
+        return False
+    if img.area_ratio < s.image_min_area_ratio:
+        return False
+    return not (img.width and img.height and min(img.width, img.height) < s.image_min_side_px)
+
+
+def _heading_context(blocks: list[Block]) -> dict[int, str]:
+    """每个图片块所在的最近标题，作为 VLM 的上下文提示。"""
+    context, current = {}, ""
+    for i, b in enumerate(blocks):
+        if b.kind == "heading":
+            current = b.text
+        elif b.kind == "image":
+            context[i] = current
+    return context
+
+
+def caption_stage(ctx: IngestContext) -> None:
+    settings = get_settings()
+    parsed: ParsedDocument = ctx.data["parsed"]
+    image_idx = [i for i, b in enumerate(parsed.blocks) if b.kind == "image"]
+    kept = [i for i in image_idx if _keep_image(parsed.blocks[i])]
+    ctx.stats.update(images_total=len(image_idx), images_filtered=len(image_idx) - len(kept))
+    if not kept:
+        ctx.report(1.0, "没有需要描述的图片")
+        return
+
+    # 按内容哈希去重，并复用历史描述（跨文档、跨知识库）
+    by_sha: dict[str, list[int]] = {}
+    for i in kept:
+        by_sha.setdefault(parsed.blocks[i].image.sha256, []).append(i)
+    cached = {
+        row.sha256: row.caption
+        for row in ctx.session.scalars(select(ImageCaption).where(ImageCaption.sha256.in_(list(by_sha))))
+    }
+    todo = [sha for sha in by_sha if sha not in cached]
+    ctx.stats.update(images_unique=len(by_sha), images_cached=len(by_sha) - len(todo))
+
+    captions = dict(cached)
+    if todo and not (settings.vlm_enabled and settings.llm_api_key):
+        ctx.stats["vlm_skipped"] = "未启用 VLM 或未配置 API Key"
+        todo = []
+
+    if todo:
+        context = _heading_context(parsed.blocks)
+        failed = 0
+        done = 0
+        executor = ThreadPoolExecutor(max_workers=settings.vlm_concurrency)
+        try:
+            futures = {}
+            for sha in todo:
+                first = by_sha[sha][0]
+                img = parsed.blocks[first].image
+                futures[executor.submit(llm.caption_image, img.data, img.mime, context.get(first))] = sha
+            pending = set(futures)
+            while pending:
+                finished, pending = wait(pending, timeout=2, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    sha = futures[fut]
+                    try:
+                        captions[sha] = fut.result()
+                        ctx.session.merge(
+                            ImageCaption(sha256=sha, model=settings.vlm_model, caption=captions[sha])
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 单张图失败不影响整份文档
+                        failed += 1
+                        logger.warning(f"图片描述失败 {sha[:12]}: {exc}")
+                    done += 1
+                # 每轮都上报一次（即使这轮没有完成的），以便及时响应取消
+                ctx.report(done / len(todo), f"图片描述 {done}/{len(todo)}")
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+        ctx.stats.update(vlm_calls=len(todo), vlm_failed=failed)
+
+    for sha, indices in by_sha.items():
+        caption = captions.get(sha) or ""
+        for i in indices:
+            parsed.blocks[i].text = f"[图片] {caption}" if caption else ""
+    ctx.stats["images_described"] = sum(1 for sha in by_sha if captions.get(sha))
+    ctx.report(1.0, "图片描述完成")
+
+
+def chunk_stage(ctx: IngestContext) -> None:
+    settings = get_settings()
+    parsed: ParsedDocument = ctx.data["parsed"]
+    parents = build_chunks(
+        parsed.blocks, settings.parent_chunk_chars, settings.child_chunk_chars, settings.child_chunk_overlap
+    )
+    session, doc = ctx.session, ctx.document
+    session.execute(delete(Chunk).where(Chunk.document_id == doc.id))
+
+    children: list[tuple[Chunk, str]] = []
+    for p in parents:
+        parent = Chunk(
+            document_id=doc.id,
+            level="parent",
+            heading=p.heading or None,
+            content=p.content,
+            page_start=p.page_start,
+            page_end=p.page_end,
+        )
+        session.add(parent)
+        session.flush()
+        for c in p.children:
+            child = Chunk(
+                document_id=doc.id,
+                parent_id=parent.id,
+                level="child",
+                source_type=c.source_type,
+                heading=p.heading or None,
+                content=c.content,
+                page_start=c.page_start,
+                page_end=c.page_end,
+            )
+            session.add(child)
+            children.append((child, p.heading))
+    session.flush()
+    if not children:
+        raise ValueError("没有解析出任何文本内容（可能是扫描件且未启用 VLM）")
+    ctx.data["children"] = children
+    ctx.stats.update(parent_chunks=len(parents), child_chunks=len(children))
+    ctx.report(1.0, f"切块完成：{len(parents)} 个父块，{len(children)} 个子块")
+
+
+def embed_stage(ctx: IngestContext) -> None:
+    settings = get_settings()
+    children: list[tuple[Chunk, str]] = ctx.data["children"]
+    texts = [embedding_text(heading, chunk.content) for chunk, heading in children]
+    vectors: list[list[float]] = []
+    batch = settings.embedding_batch_size
+    for start in range(0, len(texts), batch):
+        vectors.extend(llm.embed(texts[start : start + batch]))
+        ctx.report(len(vectors) / len(texts), f"向量化 {len(vectors)}/{len(texts)}")
+    ctx.data["dense"] = vectors
+    ctx.data["sparse"] = [sparse.document_vector(t) for t in texts]
+    ctx.stats["embedding_calls"] = (len(texts) + batch - 1) // batch
+
+
+def index_stage(ctx: IngestContext) -> None:
+    settings = get_settings()
+    doc = ctx.document
+    children: list[tuple[Chunk, str]] = ctx.data["children"]
+    vector_store.ensure_collection(doc.kb_id, settings.embedding_dim)
+    vector_store.delete_document(doc.kb_id, doc.id)  # 重新入库时先清掉旧向量
+    points = [
+        (
+            chunk.id,
+            dense,
+            sp,
+            {
+                "document_id": doc.id,
+                "chunk_id": chunk.id,
+                "parent_id": chunk.parent_id,
+                "source_type": chunk.source_type,
+                "page_start": chunk.page_start,
+                "page_end": chunk.page_end,
+            },
+        )
+        for (chunk, _), dense, sp in zip(children, ctx.data["dense"], ctx.data["sparse"], strict=True)
+    ]
+    vector_store.upsert_chunks(doc.kb_id, points)
+    doc.chunk_count = len(children)
+    ctx.report(1.0, f"已写入 {len(points)} 个向量")
+
+
+INGEST_STAGES: list[Stage] = [
+    ("validate", 0.02, validate_file),
+    ("parse", 0.2, parse_stage),
+    ("caption", 0.35, caption_stage),
+    ("chunk", 0.03, chunk_stage),
+    ("embed", 0.3, embed_stage),
+    ("index", 0.1, index_stage),
+]

@@ -20,7 +20,10 @@ async def test_protected_route_requires_token(client):
     assert bad.status_code == 401
 
 
-async def test_health_reports_degraded_dependencies(client):
+async def test_health_reports_degraded_dependencies(client, monkeypatch):
+    from app.services import vector_store
+
+    monkeypatch.setattr(vector_store, "healthy", lambda client=None: False)
     resp = await client.get("/api/health")
     assert resp.status_code == 503
     body = resp.json()

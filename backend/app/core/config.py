@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     qdrant_url: str = "http://localhost:6333"
     qdrant_api_key: str | None = None
+    # 设置后使用嵌入式 Qdrant（数据存本地目录，仅限单进程调试，需配合 CELERY_TASK_ALWAYS_EAGER）
+    qdrant_path: str | None = None
 
     # 认证
     jwt_secret: str = Field(default="change-me-in-production-please-32b", min_length=32)
@@ -45,6 +47,33 @@ class Settings(BaseSettings):
 
     # 前端开发服务器地址（生产环境由 Nginx 同源反代，不需要 CORS）
     cors_origins: list[str] = ["http://localhost:5173"]
+
+    # —— 模型服务（OpenAI 兼容网关，默认 inferera）——
+    llm_base_url: str = "https://api.inferera.com/v1"
+    llm_api_key: str | None = None
+    llm_timeout: float = 60.0
+    chat_model: str = "deepseek-v4-flash-0731"
+    vlm_model: str = "qwen3.5-35b-a3b"
+    embedding_model: str = "jina-embeddings-v3"
+    embedding_dim: int = 1024
+    embedding_batch_size: int = 32
+    rerank_model: str = "gte-rerank-v2"
+
+    # —— 入库 ——
+    # 图片过滤：面积占页面比例低于阈值、或短边像素过小的图片（logo、图标、装饰线）不送 VLM
+    image_min_area_ratio: float = 0.04
+    image_min_side_px: int = 80
+    vlm_concurrency: int = 4
+    vlm_enabled: bool = True
+    parent_chunk_chars: int = 1800
+    child_chunk_chars: int = 450
+    child_chunk_overlap: int = 60
+
+    # —— 检索与问答 ——
+    retrieve_candidates: int = 30  # 稠密、稀疏各取多少候选再做 RRF 融合
+    rerank_top_n: int = 8
+    max_context_chars: int = 12000
+    history_turns: int = 3
 
     # Celery
     celery_task_always_eager: bool = False

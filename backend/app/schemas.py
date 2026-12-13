@@ -64,3 +64,33 @@ class DocumentOut(ORMModel):
     page_count: int | None
     created_at: datetime
     latest_job: IngestJobOut | None = None
+
+
+class ConversationCreate(BaseModel):
+    title: str | None = Field(default=None, max_length=255)
+
+
+class ConversationOut(ORMModel):
+    id: int
+    kb_id: int
+    title: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class MessageOut(ORMModel):
+    id: int
+    role: str
+    content: str
+    citations: list
+    stats: dict
+    created_at: datetime
+
+
+class AskRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    top_n: int | None = Field(default=None, ge=1, le=50)

@@ -17,6 +17,8 @@ SPARSE = "sparse"
 @lru_cache
 def get_client() -> QdrantClient:
     settings = get_settings()
+    if settings.qdrant_path:
+        return QdrantClient(path=settings.qdrant_path)
     return QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=30)
 
 
@@ -70,3 +72,61 @@ def healthy(client: QdrantClient | None = None) -> bool:
         return True
     except Exception:
         return False
+
+
+def upsert_chunks(
+    kb_id: int,
+    points: list[tuple[int, list[float], tuple[list[int], list[float]], dict]],
+    client: QdrantClient | None = None,
+    batch_size: int = 128,
+) -> None:
+    """写入子块向量。points: [(子块 id, 稠密向量, (稀疏下标, 稀疏值), payload)]"""
+    client = client or get_client()
+    name = collection_name(kb_id)
+    for start in range(0, len(points), batch_size):
+        batch = points[start : start + batch_size]
+        client.upsert(
+            collection_name=name,
+            points=[
+                models.PointStruct(
+                    id=pid,
+                    vector={
+                        DENSE: dense,
+                        SPARSE: models.SparseVector(indices=sparse[0], values=sparse[1]),
+                    },
+                    payload=payload,
+                )
+                for pid, dense, sparse, payload in batch
+            ],
+            wait=True,
+        )
+
+
+def hybrid_search(
+    kb_id: int,
+    dense: list[float],
+    sparse: tuple[list[int], list[float]],
+    limit: int,
+    candidates: int,
+    client: QdrantClient | None = None,
+) -> list[models.ScoredPoint]:
+    """稠密 + 稀疏两路召回，在 Qdrant 服务端用 RRF 融合排序。"""
+    client = client or get_client()
+    name = collection_name(kb_id)
+    if not client.collection_exists(name):
+        return []
+    prefetch = [models.Prefetch(query=dense, using=DENSE, limit=candidates)]
+    if sparse[0]:
+        prefetch.append(
+            models.Prefetch(
+                query=models.SparseVector(indices=sparse[0], values=sparse[1]), using=SPARSE, limit=candidates
+            )
+        )
+    resp = client.query_points(
+        collection_name=name,
+        prefetch=prefetch,
+        query=models.FusionQuery(fusion=models.Fusion.RRF),
+        limit=limit,
+        with_payload=True,
+    )
+    return resp.points

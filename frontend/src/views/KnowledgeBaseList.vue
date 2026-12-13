@@ -68,8 +68,9 @@ onMounted(load)
     <el-table-column label="创建时间" width="180">
       <template #default="{ row }">{{ new Date(row.created_at).toLocaleString('zh-CN', { hour12: false }) }}</template>
     </el-table-column>
-    <el-table-column label="操作" width="100">
+    <el-table-column label="操作" width="140">
       <template #default="{ row }">
+        <el-button link type="primary" @click="$router.push(`/kbs/${row.id}/chat`)">问答</el-button>
         <el-button link type="danger" @click="remove(row)">删除</el-button>
       </template>
     </el-table-column>

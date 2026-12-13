@@ -1,0 +1,101 @@
+"""模型服务客户端：生成、VLM、Embedding、Rerank，统一走 OpenAI 兼容网关。
+
+- Worker（同步）用 ``OpenAI``，并发用线程池；API（异步）用 ``AsyncOpenAI`` 做流式生成。
+- 测试里整体替换本模块的函数，不发真实请求。
+"""
+
+import base64
+from functools import lru_cache
+
+import httpx
+from openai import AsyncOpenAI, OpenAI
+
+from app.core.config import get_settings
+
+
+class ModelNotConfigured(RuntimeError):
+    pass
+
+
+def _api_key() -> str:
+    key = get_settings().llm_api_key
+    if not key:
+        raise ModelNotConfigured("未配置模型 API Key（环境变量 LLM_API_KEY）")
+    return key
+
+
+@lru_cache
+def sync_client() -> OpenAI:
+    s = get_settings()
+    return OpenAI(base_url=s.llm_base_url, api_key=_api_key(), timeout=s.llm_timeout, max_retries=2)
+
+
+@lru_cache
+def async_client() -> AsyncOpenAI:
+    s = get_settings()
+    return AsyncOpenAI(base_url=s.llm_base_url, api_key=_api_key(), timeout=s.llm_timeout, max_retries=2)
+
+
+def embed(texts: list[str], task: str = "retrieval.passage") -> list[list[float]]:
+    """批量向量化。jina-embeddings-v3 区分 passage / query 两种任务，网关不认识的参数会被忽略。"""
+    s = get_settings()
+    resp = sync_client().embeddings.create(
+        model=s.embedding_model, input=texts, extra_body={"task": task, "dimensions": s.embedding_dim}
+    )
+    return [d.embedding for d in sorted(resp.data, key=lambda d: d.index)]
+
+
+async def aembed_query(text: str) -> list[float]:
+    s = get_settings()
+    resp = await async_client().embeddings.create(
+        model=s.embedding_model,
+        input=[text],
+        extra_body={"task": "retrieval.query", "dimensions": s.embedding_dim},
+    )
+    return resp.data[0].embedding
+
+
+async def arerank(query: str, documents: list[str], top_n: int) -> list[tuple[int, float]]:
+    """调用 /rerank，返回 [(原始下标, 分数)]，按分数降序。gte-rerank-v2 必须传 top_n。"""
+    s = get_settings()
+    async with httpx.AsyncClient(timeout=s.llm_timeout) as client:
+        resp = await client.post(
+            f"{s.llm_base_url.rstrip('/')}/rerank",
+            headers={"Authorization": f"Bearer {_api_key()}"},
+            json={"model": s.rerank_model, "query": query, "documents": documents, "top_n": top_n},
+        )
+        resp.raise_for_status()
+    results = resp.json().get("results", [])
+    return sorted(((r["index"], float(r["relevance_score"])) for r in results), key=lambda x: -x[1])
+
+
+CAPTION_PROMPT = (
+    "你是金融文档的图片解析助手。请用中文描述这张图片中对回答问题有用的信息：\n"
+    "- 图表：说明图表类型、标题、坐标轴含义，并尽量列出关键数值和趋势；\n"
+    "- 表格：转写为 Markdown 表格；\n"
+    "- 截图或照片：概括其内容。\n"
+    "如果图片只是 logo、图标、装饰或没有可用信息，只回复：无信息"
+)
+NO_INFO = "无信息"
+
+
+def caption_image(image: bytes, mime: str = "image/png", context: str | None = None) -> str:
+    """调用 VLM 生成图片描述；判定为装饰图时返回空字符串。"""
+    data_url = f"data:{mime};base64,{base64.b64encode(image).decode()}"
+    prompt = CAPTION_PROMPT + (f"\n\n图片所在章节：{context}" if context else "")
+    resp = sync_client().chat.completions.create(
+        model=get_settings().vlm_model,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ],
+        max_tokens=800,
+        temperature=0.1,
+    )
+    text = (resp.choices[0].message.content or "").strip()
+    return "" if text.startswith(NO_INFO) or len(text) < 8 else text

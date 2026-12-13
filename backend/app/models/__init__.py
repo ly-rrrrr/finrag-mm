@@ -95,6 +95,7 @@ class Document(TimestampMixin, Base):
 
     knowledge_base: Mapped[KnowledgeBase] = relationship(back_populates="documents")
     jobs: Mapped[list["IngestJob"]] = relationship(back_populates="document", cascade="all, delete-orphan")
+    chunks: Mapped[list["Chunk"]] = relationship(cascade="all, delete-orphan", passive_deletes=True)
 
 
 class JobStatus(enum.StrEnum):
@@ -128,3 +129,66 @@ class IngestJob(TimestampMixin, Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
 
     document: Mapped[Document] = relationship(back_populates="jobs")
+
+
+class Chunk(Base):
+    """切块。父块（parent）保存完整章节上下文，子块（child）用于向量检索。
+
+    向量只写子块；检索命中子块后，按 parent_id 回填父块文本给大模型，兼顾"检索准"和"上下文全"。
+    Qdrant 的点 id 直接使用子块 id。
+    """
+
+    __tablename__ = "chunks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    document_id: Mapped[int] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    parent_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chunks.id", ondelete="CASCADE"), index=True, default=None
+    )
+    level: Mapped[str] = mapped_column(String(8))  # parent | child
+    source_type: Mapped[str] = mapped_column(String(8), default="text")  # text | table | image
+    heading: Mapped[str | None] = mapped_column(Text, default=None)  # 标题路径，如 "第1章 > 1.1 收入构成"
+    content: Mapped[str] = mapped_column(Text)
+    page_start: Mapped[int | None] = mapped_column(Integer, default=None)  # 从 1 开始
+    page_end: Mapped[int | None] = mapped_column(Integer, default=None)
+
+
+class ImageCaption(Base):
+    """图片描述缓存：按图片内容 sha256 复用，同一张图（页眉 logo、跨文档重复的图表）只调用一次 VLM。"""
+
+    __tablename__ = "image_captions"
+
+    sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+    model: Mapped[str] = mapped_column(String(64))
+    caption: Mapped[str] = mapped_column(Text)  # 空字符串表示 VLM 判定为无信息量的装饰图
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Conversation(TimestampMixin, Base):
+    __tablename__ = "conversations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kb_id: Mapped[int] = mapped_column(ForeignKey("knowledge_bases.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(255), default="新对话")
+
+    messages: Mapped[list["Message"]] = relationship(
+        back_populates="conversation", cascade="all, delete-orphan", order_by="Message.id"
+    )
+
+
+class Message(Base):
+    __tablename__ = "messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(16))  # user | assistant
+    content: Mapped[str] = mapped_column(Text)
+    # 助手消息的引用列表与耗时统计（检索 / 重排 / 首字 / 总耗时、token 数）
+    citations: Mapped[list] = mapped_column(JSONType, default=list)
+    stats: Mapped[dict] = mapped_column(JSONType, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    conversation: Mapped[Conversation] = relationship(back_populates="messages")

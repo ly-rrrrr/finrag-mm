@@ -16,6 +16,7 @@ const ACCEPT = '.pdf,.docx,.pptx,.xlsx,.md,.txt,.png,.jpg,.jpeg'
 const STAGE_LABEL: Record<string, string> = {
   validate: '校验',
   parse: '解析',
+  caption: '图片描述',
   chunk: '切块',
   embed: '向量化',
   index: '写入索引',
@@ -26,6 +27,35 @@ const JOB_TAG: Record<JobStatus, { text: string; type: 'info' | 'primary' | 'suc
   succeeded: { text: '已完成', type: 'success' },
   failed: { text: '失败', type: 'danger' },
   cancelled: { text: '已取消', type: 'warning' },
+}
+
+// 后端用 JSONB 存统计，键顺序不保证，这里按入库流程排序展示
+const STAT_LABEL: [string, string][] = [
+  ['pages', '页数'],
+  ['blocks', '内容块'],
+  ['tables', '表格'],
+  ['images_found', '图片出现次数'],
+  ['images_repeated', '重复出现（跳过）'],
+  ['images_total', '抽取的图片'],
+  ['images_filtered', '过滤的小图'],
+  ['images_unique', '去重后待描述'],
+  ['images_cached', '复用历史描述'],
+  ['vlm_calls', 'VLM 调用'],
+  ['vlm_failed', 'VLM 失败'],
+  ['vlm_skipped', 'VLM 跳过原因'],
+  ['images_described', '有效图片描述'],
+  ['parent_chunks', '父块'],
+  ['child_chunks', '子块'],
+  ['embedding_calls', 'Embedding 调用'],
+]
+
+function statRows(stats: Record<string, number | string>) {
+  const rows = STAT_LABEL.filter(([key]) => key in stats).map(([key, label]) => ({ label, value: String(stats[key]) }))
+  for (const stage of Object.keys(STAGE_LABEL)) {
+    const value = stats[`${stage}_sec`]
+    if (value !== undefined) rows.push({ label: `${STAGE_LABEL[stage]}耗时`, value: `${value} s` })
+  }
+  return rows
 }
 
 const isActive = (d: KbDocument) => d.latest_job?.status === 'queued' || d.latest_job?.status === 'running'
@@ -109,6 +139,9 @@ onBeforeUnmount(stopPolling)
 <template>
   <el-page-header @back="$router.push('/kbs')">
     <template #content>{{ kb?.name ?? '知识库' }}</template>
+    <template #extra>
+      <el-button type="primary" @click="$router.push(`/kbs/${id}/chat`)">进入问答</el-button>
+    </template>
   </el-page-header>
   <p v-if="kb?.description" class="desc">{{ kb.description }}</p>
 
@@ -151,7 +184,19 @@ onBeforeUnmount(stopPolling)
         </template>
       </template>
     </el-table-column>
-    <el-table-column prop="chunk_count" label="切块数" width="90" />
+    <el-table-column prop="chunk_count" label="切块数" width="80" />
+    <el-table-column label="统计" width="80">
+      <template #default="{ row }">
+        <el-popover v-if="row.latest_job && Object.keys(row.latest_job.stats).length" placement="left" :width="280">
+          <template #reference>
+            <el-button link type="primary">查看</el-button>
+          </template>
+          <div v-for="r in statRows(row.latest_job.stats)" :key="r.label" class="stat-row">
+            <span>{{ r.label }}</span><span>{{ r.value }}</span>
+          </div>
+        </el-popover>
+      </template>
+    </el-table-column>
     <el-table-column label="操作" width="170">
       <template #default="{ row }">
         <el-button v-if="isActive(row)" link type="warning" :disabled="row.latest_job.cancel_requested" @click="cancel(row)">
@@ -177,6 +222,12 @@ onBeforeUnmount(stopPolling)
   margin-top: 6px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+.stat-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  line-height: 1.8;
 }
 .stage {
   font-size: 12px;

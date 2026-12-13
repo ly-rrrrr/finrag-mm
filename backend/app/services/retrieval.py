@@ -1,0 +1,119 @@
+"""检索：稠密 + 稀疏混合召回（Qdrant RRF）→ Rerank 精排 → 父块回填。"""
+
+import time
+from dataclasses import asdict, dataclass
+
+from fastapi.concurrency import run_in_threadpool
+from loguru import logger
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.ingest.chunking import embedding_text
+from app.models import Chunk, Document
+from app.services import llm, sparse, vector_store
+
+
+@dataclass
+class Hit:
+    """一条检索结果。content 是命中的子块，context 是回填后交给大模型的父块。"""
+
+    chunk_id: int
+    parent_id: int | None
+    document_id: int
+    filename: str
+    heading: str | None
+    source_type: str
+    page_start: int | None
+    page_end: int | None
+    content: str
+    context: str
+    score: float
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+async def retrieve(
+    db: AsyncSession, kb_id: int, query: str, top_n: int | None = None
+) -> tuple[list[Hit], dict]:
+    settings = get_settings()
+    top_n = top_n or settings.rerank_top_n
+    stats: dict = {}
+
+    t0 = time.perf_counter()
+    dense = await llm.aembed_query(query)
+    points = await run_in_threadpool(
+        vector_store.hybrid_search,
+        kb_id,
+        dense,
+        sparse.query_vector(query),
+        settings.retrieve_candidates,
+        settings.retrieve_candidates,
+    )
+    stats["retrieve_ms"] = round((time.perf_counter() - t0) * 1000)
+    stats["candidates"] = len(points)
+    if not points:
+        return [], stats
+
+    ids = [int(p.id) for p in points]
+    rows = (await db.execute(select(Chunk, Document.filename).join(Document).where(Chunk.id.in_(ids)))).all()
+    by_id = {chunk.id: (chunk, filename) for chunk, filename in rows}
+    # 保持 RRF 顺序；向量库里可能残留已删除文档的点，这里顺便过滤
+    ordered = [(by_id[i][0], by_id[i][1], p.score) for i, p in zip(ids, points, strict=True) if i in by_id]
+
+    t1 = time.perf_counter()
+    try:
+        ranked = await llm.arerank(
+            query, [embedding_text(c.heading or "", c.content) for c, _, _ in ordered], top_n=top_n
+        )
+        selected = [(ordered[i], score) for i, score in ranked]
+    except Exception as exc:  # noqa: BLE001 - Rerank 不可用时退化为 RRF 排序，问答不中断
+        logger.warning(f"Rerank 失败，使用 RRF 排序: {exc}")
+        stats["rerank_error"] = str(exc)[:200]
+        selected = [(item, item[2]) for item in ordered[:top_n]]
+    stats["rerank_ms"] = round((time.perf_counter() - t1) * 1000)
+
+    parent_ids = {c.parent_id for (c, _, _), _ in selected if c.parent_id}
+    parents = (
+        {p.id: p for p in (await db.scalars(select(Chunk).where(Chunk.id.in_(parent_ids)))).all()}
+        if parent_ids
+        else {}
+    )
+
+    hits = []
+    for (chunk, filename, _), score in selected:
+        parent = parents.get(chunk.parent_id)
+        hits.append(
+            Hit(
+                chunk_id=chunk.id,
+                parent_id=chunk.parent_id,
+                document_id=chunk.document_id,
+                filename=filename,
+                heading=chunk.heading,
+                source_type=chunk.source_type,
+                page_start=chunk.page_start,
+                page_end=chunk.page_end,
+                content=chunk.content,
+                context=parent.content if parent else chunk.content,
+                score=round(score, 4),
+            )
+        )
+    return hits, stats
+
+
+def build_context(hits: list[Hit], max_chars: int) -> list[Hit]:
+    """按排名取父块拼上下文：同一父块只放一次，总长不超过 max_chars。"""
+    chosen: list[Hit] = []
+    seen: set[int] = set()
+    total = 0
+    for hit in hits:
+        key = hit.parent_id or hit.chunk_id
+        if key in seen:
+            continue
+        if chosen and total + len(hit.context) > max_chars:
+            continue
+        seen.add(key)
+        chosen.append(hit)
+        total += len(hit.context)
+    return chosen

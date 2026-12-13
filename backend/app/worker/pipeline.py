@@ -4,7 +4,7 @@
 ``report`` 同时检查取消标记：用户点了“取消”后，下一次 ``report`` 会抛出 ``JobCancelled``，
 流水线据此清理已写入的向量并把任务标记为 cancelled。
 
-M1 只有一个校验阶段，解析 / 切块 / 向量化在 M2 接入。
+具体的入库阶段（解析 / 图片描述 / 切块 / 向量化 / 写索引）定义在 ``app.worker.stages``。
 """
 
 import time
@@ -13,9 +13,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from loguru import logger
+from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
-from app.models import Document, DocumentStatus, IngestJob, JobStatus, utcnow
+from app.models import Chunk, Document, DocumentStatus, IngestJob, JobStatus, utcnow
 from app.services import vector_store
 
 
@@ -29,6 +30,7 @@ class IngestContext:
     job: IngestJob
     document: Document
     stats: dict = field(default_factory=dict)
+    data: dict = field(default_factory=dict)  # 阶段之间传递的中间结果（解析结果、子块、向量等）
     # 阶段在总进度中的区间 [start, end)
     _span: tuple[float, float] = (0.0, 1.0)
 
@@ -94,19 +96,22 @@ def run_pipeline(session: Session, job_id: int, stages: list[Stage] | None = Non
         _finish(session, job, document, JobStatus.succeeded, "入库完成")
     except JobCancelled:
         session.rollback()
-        _cleanup_vectors(document)
+        _cleanup(session, document)
         job.stats = ctx.stats
         _finish(session, job, document, JobStatus.cancelled, "已取消")
     except Exception as exc:  # noqa: BLE001 - 任何失败都要落库，方便前端展示
         logger.exception(f"入库失败 job={job_id}")
         session.rollback()
-        _cleanup_vectors(document)
+        _cleanup(session, document)
         job.stats = ctx.stats
         _finish(session, job, document, JobStatus.failed, f"{type(exc).__name__}: {exc}"[:2000])
     return job.status
 
 
-def _cleanup_vectors(document: Document) -> None:
+def _cleanup(session: Session, document: Document) -> None:
+    """失败或取消时删除本次写入的切块和向量，文档不会处于"一半入库"的状态。"""
+    session.execute(delete(Chunk).where(Chunk.document_id == document.id))
+    document.chunk_count = 0
     try:
         vector_store.delete_document(document.kb_id, document.id)
     except Exception as exc:  # noqa: BLE001 - 清理失败不影响任务状态落库

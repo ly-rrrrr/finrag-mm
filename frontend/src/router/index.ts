@@ -18,6 +18,12 @@ const router = createRouter({
           component: () => import('@/views/KnowledgeBaseDetail.vue'),
           props: (route) => ({ id: Number(route.params.id) }),
         },
+        {
+          path: 'kbs/:id/chat',
+          name: 'kb-chat',
+          component: () => import('@/views/ChatView.vue'),
+          props: (route) => ({ id: Number(route.params.id) }),
+        },
       ],
     },
     { path: '/:pathMatch(.*)*', redirect: '/kbs' },

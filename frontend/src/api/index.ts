@@ -1,5 +1,5 @@
-import { http } from './http'
-import type { IngestJob, KbDocument, KnowledgeBase, User } from './types'
+import { http, TOKEN_KEY } from './http'
+import type { ChatMessage, Citation, Conversation, IngestJob, KbDocument, KnowledgeBase, User } from './types'
 
 export const authApi = {
   async login(username: string, password: string): Promise<string> {
@@ -38,4 +38,60 @@ export const documentApi = {
 
 export const jobApi = {
   cancel: (id: number) => http.post<IngestJob>(`/jobs/${id}/cancel`).then((r) => r.data),
+}
+
+export const chatApi = {
+  list: (kbId: number) => http.get<Conversation[]>(`/knowledge-bases/${kbId}/conversations`).then((r) => r.data),
+  create: (kbId: number) => http.post<Conversation>(`/knowledge-bases/${kbId}/conversations`, {}).then((r) => r.data),
+  remove: (id: number) => http.delete(`/conversations/${id}`),
+  messages: (id: number) => http.get<ChatMessage[]>(`/conversations/${id}/messages`).then((r) => r.data),
+}
+
+export interface AskHandlers {
+  onCitations?: (citations: Citation[], query: string) => void
+  onDelta?: (text: string) => void
+  onError?: (message: string) => void
+  onDone?: (messageId: number, stats: Record<string, number | string>) => void
+}
+
+/** 提问并读取 SSE 流。EventSource 不支持 POST 和自定义请求头，所以用 fetch 手动解析。 */
+export async function ask(conversationId: number, content: string, handlers: AskHandlers, signal?: AbortSignal) {
+  const resp = await fetch(`/api/conversations/${conversationId}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY) ?? ''}` },
+    body: JSON.stringify({ content }),
+    signal,
+  })
+  if (resp.status === 401) {
+    localStorage.removeItem(TOKEN_KEY)
+    location.href = `/login?redirect=${encodeURIComponent(location.pathname)}`
+    return
+  }
+  if (!resp.ok || !resp.body) {
+    const detail = await resp.json().catch(() => ({}))
+    throw new Error(typeof detail.detail === 'string' ? detail.detail : `请求失败（${resp.status}）`)
+  }
+  const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    buffer += value
+    let sep: number
+    while ((sep = buffer.indexOf('\n\n')) >= 0) {
+      const raw = buffer.slice(0, sep)
+      buffer = buffer.slice(sep + 2)
+      let event = 'message'
+      let data = ''
+      for (const line of raw.split('\n')) {
+        if (line.startsWith('event: ')) event = line.slice(7)
+        else if (line.startsWith('data: ')) data += line.slice(6)
+      }
+      const payload = data ? JSON.parse(data) : {}
+      if (event === 'citations') handlers.onCitations?.(payload.citations, payload.query)
+      else if (event === 'delta') handlers.onDelta?.(payload.text)
+      else if (event === 'error') handlers.onError?.(payload.message)
+      else if (event === 'done') handlers.onDone?.(payload.message_id, payload.stats)
+    }
+  }
 }

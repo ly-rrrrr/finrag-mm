@@ -1,6 +1,8 @@
 # 一键启动：docker compose up -d --build
 # 访问 http://localhost:8080 ，默认账号见 .env（ADMIN_USERNAME / ADMIN_PASSWORD）
 
+# 后端与 Worker 共用：.env 里的所有配置（模型名、API Key、并发数等）都会传入容器，
+# 下面这些与容器网络相关的地址再覆盖一次
 x-backend-env: &backend-env
   DATABASE_URL: postgresql+asyncpg://finrag:${POSTGRES_PASSWORD:-finrag}@postgres:5432/finrag
   DATABASE_URL_SYNC: postgresql+psycopg://finrag:${POSTGRES_PASSWORD:-finrag}@postgres:5432/finrag
@@ -10,6 +12,10 @@ x-backend-env: &backend-env
   ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
   ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
   UPLOAD_DIR: /data/uploads
+  # 访问模型网关如需走宿主机代理，在 .env 设置 MODEL_PROXY=http://host.docker.internal:7890
+  HTTPS_PROXY: ${MODEL_PROXY:-}
+  HTTP_PROXY: ${MODEL_PROXY:-}
+  NO_PROXY: localhost,127.0.0.1,postgres,redis,qdrant,backend
 
 services:
   postgres:
@@ -45,7 +51,10 @@ services:
 
   backend:
     build: ./backend
+    env_file: .env
     environment: *backend-env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - uploads:/data/uploads
     ports:
@@ -58,6 +67,7 @@ services:
   worker:
     build: ./backend
     command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=${WORKER_CONCURRENCY:-2}
+    env_file: .env
     environment: *backend-env
     volumes:
       - uploads:/data/uploads

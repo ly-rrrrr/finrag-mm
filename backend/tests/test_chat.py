@@ -1,0 +1,122 @@
+import json
+
+import pytest
+
+from app.db.session import get_sync_sessionmaker
+from app.services import tasks_client
+from app.worker.pipeline import run_pipeline
+from app.worker.stages import INGEST_STAGES
+from tests.samples import make_report_pdf
+
+
+@pytest.fixture
+async def kb_with_doc(auth_client, fake_llm, monkeypatch, tmp_path):
+    """通过 API 上传并（同步）完成入库，返回知识库 id。"""
+
+    def run_inline(job_id: int) -> str:
+        with get_sync_sessionmaker()() as s:
+            run_pipeline(s, job_id, INGEST_STAGES)
+        return "inline"
+
+    monkeypatch.setattr(tasks_client, "enqueue_ingest", run_inline)
+    kb_id = (await auth_client.post("/api/knowledge-bases", json={"name": "年报"})).json()["id"]
+    pdf = make_report_pdf(tmp_path / "招商银行2024年报.pdf").read_bytes()
+    doc = (
+        await auth_client.post(
+            f"/api/knowledge-bases/{kb_id}/documents", files={"file": ("招商银行2024年报.pdf", pdf)}
+        )
+    ).json()
+    assert doc["status"] == "completed", doc["latest_job"]
+    return kb_id
+
+
+def parse_sse(body: str) -> list[tuple[str, dict]]:
+    events = []
+    for block in body.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in block.splitlines())
+        events.append((lines["event"], json.loads(lines["data"])))
+    return events
+
+
+async def test_search_returns_reranked_hits_with_parent_context(auth_client, kb_with_doc):
+    resp = await auth_client.post(
+        f"/api/knowledge-bases/{kb_with_doc}/search", json={"query": "不良贷款率是多少"}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["stats"]["candidates"] > 0
+    top = body["hits"][0]
+    assert "不良贷款率" in top["content"]
+    assert top["filename"] == "招商银行2024年报.pdf"
+    assert top["page_start"] == 2
+    assert len(top["context"]) >= len(top["content"])  # 父块回填
+
+
+async def test_ask_streams_citations_answer_and_persists(auth_client, kb_with_doc, fake_llm):
+    conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
+    resp = await auth_client.post(
+        f"/api/conversations/{conv['id']}/messages", json={"content": "2024年营业收入是多少？"}
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = parse_sse(resp.text)
+    names = [e for e, _ in events]
+    assert names[0] == "citations" and names[-1] == "done"
+    citations = events[0][1]["citations"]
+    assert citations and citations[0]["index"] == 1
+    answer = "".join(d["text"] for e, d in events if e == "delta")
+    assert answer == "".join(fake_llm.answer_pieces)
+
+    # 发给大模型的提示里带有编号资料
+    prompt = fake_llm.chat_requests[-1]["messages"][-1]["content"]
+    assert "[1] 《招商银行2024年报.pdf》" in prompt
+
+    messages = (await auth_client.get(f"/api/conversations/{conv['id']}/messages")).json()
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    assert messages[1]["content"] == answer
+    assert messages[1]["citations"][0]["filename"] == "招商银行2024年报.pdf"
+    assert messages[1]["stats"]["completion_tokens"] == 3
+
+    convs = (await auth_client.get(f"/api/knowledge-bases/{kb_with_doc}/conversations")).json()
+    assert convs[0]["title"] == "2024年营业收入是多少？"
+
+
+async def test_follow_up_question_is_rewritten(auth_client, kb_with_doc, fake_llm):
+    conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
+    url = f"/api/conversations/{conv['id']}/messages"
+    await auth_client.post(url, json={"content": "招商银行2024年营业收入是多少？"})
+    events = parse_sse((await auth_client.post(url, json={"content": "那净利润呢？"})).text)
+    assert events[0][1]["query"] == "2024年招商银行的净利润是多少？"
+    done = events[-1][1]
+    assert done["stats"]["rewritten_query"] == "2024年招商银行的净利润是多少？"
+
+
+async def test_rerank_failure_falls_back_to_rrf(auth_client, kb_with_doc, fake_llm):
+    fake_llm.rerank_error = RuntimeError("rerank 503")
+    resp = await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/search", json={"query": "营业收入"})
+    body = resp.json()
+    assert body["hits"]
+    assert "rerank 503" in body["stats"]["rerank_error"]
+
+
+async def test_generation_error_is_reported_as_event(auth_client, kb_with_doc, fake_llm, monkeypatch):
+    from app.services import llm
+
+    async def broken(text):
+        raise RuntimeError("gateway down")
+
+    conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
+    monkeypatch.setattr(llm, "aembed_query", broken)
+    events = parse_sse(
+        (
+            await auth_client.post(f"/api/conversations/{conv['id']}/messages", json={"content": "营业收入"})
+        ).text
+    )
+    assert [e for e, _ in events] == ["error", "done"]
+    assert "gateway down" in events[0][1]["message"]
+
+
+async def test_conversation_isolation_and_delete(auth_client, kb_with_doc):
+    conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
+    assert (await auth_client.delete(f"/api/conversations/{conv['id']}")).status_code == 204
+    assert (await auth_client.get(f"/api/conversations/{conv['id']}/messages")).status_code == 404

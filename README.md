@@ -2,7 +2,7 @@
 
 面向金融文档（年报、研报、银行流水、发票）的多模态 RAG 知识库。目标是把"上传 → 解析 → 切块 → 检索 → 问答 → 评测"做成一条可观测、可取消、可复现的完整链路。
 
-> 当前进度：**M1 项目骨架已完成**（认证、知识库、文档上传、可取消的异步入库任务、前端管理页）。解析、检索与问答在 M2–M3 接入，见下方路线图。
+> 当前进度：**M2 完整可用版已完成**：上传 → 入库（解析 / 图片描述 / 父子块 / 混合向量）→ 流式问答带引用。M3 做视觉检索、解析器对比、链路追踪与评测。
 
 ## 架构
 
@@ -15,8 +15,36 @@ flowchart LR
     W --> PG
     W --> Q[(Qdrant<br/>稠密 + 稀疏向量)]
     W -.可选.-> M[本机 MinerU 服务]
-    API -->|检索 M3| Q
+    API -->|混合检索| Q
+    API -->|生成 / Rerank| LLM[模型网关<br/>OpenAI 兼容]
+    W -->|VLM / Embedding| LLM
 ```
+
+### 入库流水线
+
+```
+校验 → 解析 → 图片描述 → 切块 → 向量化 → 写索引
+```
+
+| 阶段 | 做什么 | 关键设计 |
+| --- | --- | --- |
+| 解析 | PDF（PyMuPDF4LLM）、Word、PPT、Excel、Markdown、图片统一成 Block 序列 | 保留标题层级；表格转 Markdown；同一图片对象跨页出现（页眉 logo）只抽一次 |
+| 图片描述 | VLM 把图表 / 表格截图转成文字 | 面积占比 < 4% 或短边 < 80px 的小图直接过滤；按图片 sha256 缓存描述，跨文档复用；线程池并发调用 |
+| 切块 | 结构感知的父子块 | 父块不跨章节（~1800 字）；子块按句切分并整句重叠（~450 字）；表格、图片描述单独成块，长表格按行拆并重复表头 |
+| 向量化 | 稠密：jina-embeddings-v3；稀疏：jieba 分词 + BM25 词频 | 稀疏向量的 IDF 由 Qdrant 服务端统计，不用自己维护倒排索引 |
+| 写索引 | 子块写入 Qdrant，父块存 PostgreSQL | 重新入库先删旧数据；失败或取消时回滚切块并删除已写向量 |
+
+每个阶段都会上报进度和耗时，任务详情里能看到"过滤了几张图、复用了几次描述、调用了几次 VLM"等统计，方便量化优化效果。
+
+### 问答链路
+
+```
+（多轮时）问题改写 → 稠密 + 稀疏召回 → RRF 融合 → Rerank 精排 → 父块回填 → 流式生成（SSE）
+```
+
+- 回答中用 `[1]` `[2]` 标注来源，前端点击即可查看原文（高亮命中的子块、显示文件名、页码、章节）。
+- Rerank 服务不可用时自动退化为 RRF 排序，问答不中断。
+- 每条回答记录检索、重排、首字、总耗时和 token 用量。
 
 - **API 与入库解耦**：上传只负责落盘、按内容 sha256 去重、创建任务；解析等重活在 Worker 里跑，API 始终秒回。
 - **入库流水线**按阶段执行（校验 → 解析 → 切块 → 向量化 → 写索引），每个阶段带权重，前端看到的是统一的 0–100% 进度和当前阶段。
@@ -31,8 +59,9 @@ flowchart LR
 | 数据库 | PostgreSQL 16 + SQLAlchemy 2（async）+ Alembic | JSONB 存入库配置和统计；迁移可回滚，CI 中校验模型与迁移一致 |
 | 任务队列 | Celery + Redis | 重试、撤销、`acks_late` 防丢任务；跑在 Linux 容器里 |
 | 向量库 | Qdrant | 原生混合检索（dense + sparse + RRF）、payload 过滤、多向量（为视觉检索预留） |
-| 文档解析（M2） | Docling（默认）/ MinerU（可选） | Docling CPU 可跑、自带版面分析与图片过滤；MinerU 对中文表格更强，以 HTTP 服务方式接入 |
-| 编排与观测（M3） | LangGraph + Langfuse | 可控的多步检索流程；每次问答的检索、重排、生成耗时与成本可追踪 |
+| 文档解析 | PyMuPDF4LLM（当前）；Docling / MinerU（M3 对比） | PyMuPDF4LLM 纯本地、无需下载模型、速度快，能识别标题和表格，先保证链路完整；M3 用评测集对比三者再定默认 |
+| 模型 | 生成 deepseek-v4-flash、VLM qwen3.5-35b-a3b、Embedding jina-embeddings-v3、Rerank gte-rerank-v2 | 通过 OpenAI 兼容网关调用，按性价比选择，全部可在 `.env` 中替换 |
+| 编排与观测（M3） | LangGraph + Langfuse | 多步 / 自适应检索流程；每次问答的检索、重排、生成耗时与成本可追踪 |
 | 前端 | Vue 3 + TypeScript + Vite + Element Plus + Pinia | 组合式 API + 类型检查；管理后台类组件齐全 |
 | 工程化 | uv、ruff、pytest、GitHub Actions、Docker Compose | 依赖锁定、统一格式、一键启动 |
 
@@ -42,7 +71,7 @@ flowchart LR
 
 ```bash
 cp .env.example .env
-# 编辑 .env：至少填写 JWT_SECRET（32 位以上）
+# 编辑 .env：至少填写 JWT_SECRET（32 位以上）和 LLM_API_KEY
 docker compose up -d --build
 ```
 
@@ -81,7 +110,7 @@ npm run dev                                    # http://localhost:5173
 ```bash
 cd backend
 uv run ruff check . && uv run ruff format --check .
-uv run pytest -q        # 使用 SQLite，不依赖外部服务
+uv run pytest -q        # SQLite + 进程内 Qdrant + 假模型，不依赖外部服务
 ```
 
 ## API 概览
@@ -97,6 +126,10 @@ uv run pytest -q        # 使用 SQLite，不依赖外部服务
 | DELETE | `/api/documents/{id}` | 删除文档及其向量 |
 | GET | `/api/jobs/{id}` | 入库任务进度 |
 | POST | `/api/jobs/{id}/cancel` | 取消入库任务 |
+| GET / POST | `/api/knowledge-bases/{id}/conversations` | 对话列表 / 新建对话 |
+| GET | `/api/conversations/{id}/messages` | 对话历史（含引用与耗时） |
+| POST | `/api/conversations/{id}/messages` | 提问，SSE 流式返回 `citations` → `delta` → `done` |
+| POST | `/api/knowledge-bases/{id}/search` | 只检索不生成，用于调试召回和离线评测 |
 | GET | `/api/health` | 数据库、Redis、Qdrant 健康状态 |
 
 ## 目录结构
@@ -108,23 +141,22 @@ backend/
     core/           配置、安全
     db/             数据库会话
     models/         ORM 模型
-    services/       文件存储、Qdrant 封装、任务投递
-    worker/         Celery 应用、入库流水线框架
+    ingest/         文档解析、父子块切分
+    services/       模型客户端、稀疏向量、Qdrant 封装、检索、问答、文件存储
+    worker/         Celery 应用、流水线框架与各入库阶段
   alembic/          数据库迁移
   tests/            API 与流水线测试
 frontend/
   src/api           axios 封装与接口类型
-  src/views         登录、知识库列表、知识库详情（上传 / 进度 / 取消）
+  src/views         登录、知识库列表、知识库详情（上传 / 进度 / 统计）、问答页（流式 / 引用）
 docker-compose.yml
 ```
 
 ## 路线图
 
 - [x] **M1 骨架**：认证、知识库与文档管理、可取消的异步入库任务、前端管理页、CI、Docker Compose
-- [ ] **M2 入库流水线**：Docling / MinerU 解析、结构感知切块（父子块）、图片过滤与按内容哈希复用、VLM 描述并发、Embedding 写入 Qdrant
-- [ ] **M3 检索与问答**：稠密 + 稀疏混合检索、Rerank、父块回填、LangGraph 编排、SSE 流式回答与引用、Langfuse 追踪
-- [ ] **M4 视觉检索**：页面截图多向量检索，处理图表密集页面
-- [ ] **M5 评测与收尾**：ViDoRe V3 金融子集 + FinRAGBench-V 中文子集（约 20 题）上对比不同解析器与检索配置；前端问答页
+- [x] **M2 完整可用版**：多格式解析、图片过滤与描述缓存、父子块、混合检索 + Rerank、流式问答带引用、问答页
+- [ ] **M3 优化与评测**：视觉检索（页面截图多向量）、Docling / MinerU 解析对比、LangGraph 自适应检索、Langfuse 追踪；在 ViDoRe V3 金融子集 + FinRAGBench-V 中文子集（约 20 题）上量化各项改动
 
 ## 数据与隐私
 
