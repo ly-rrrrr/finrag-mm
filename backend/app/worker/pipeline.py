@@ -79,6 +79,7 @@ def run_pipeline(session: Session, job_id: int, stages: list[Stage] | None = Non
     document.status = DocumentStatus.processing
     session.commit()
 
+    logger.info(f"[job {job_id}] 开始入库《{document.filename}》（{document.file_size / 1024:.0f} KB）")
     ctx = IngestContext(session=session, job=job, document=document)
     total = sum(weight for _, weight, _ in stages) or 1.0
     done = 0.0
@@ -91,14 +92,20 @@ def run_pipeline(session: Session, job_id: int, stages: list[Stage] | None = Non
             t0 = time.perf_counter()
             fn(ctx)
             ctx.stats[f"{name}_sec"] = round(time.perf_counter() - t0, 3)
+            logger.info(f"[job {job_id}] {name} 完成，耗时 {ctx.stats[f'{name}_sec']}s：{job.message or ''}")
             done += weight
         job.stats = ctx.stats
         _finish(session, job, document, JobStatus.succeeded, "入库完成")
+        total = sum(v for k, v in ctx.stats.items() if k.endswith("_sec"))
+        logger.info(
+            f"[job {job_id}] 入库完成《{document.filename}》，共 {document.chunk_count} 个子块，总耗时 {total:.1f}s"
+        )
     except JobCancelled:
         session.rollback()
         _cleanup(session, document)
         job.stats = ctx.stats
         _finish(session, job, document, JobStatus.cancelled, "已取消")
+        logger.info(f"[job {job_id}] 已取消（停在 {job.stage} 阶段），已清理写入的数据")
     except Exception as exc:  # noqa: BLE001 - 任何失败都要落库，方便前端展示
         logger.exception(f"入库失败 job={job_id}")
         session.rollback()

@@ -94,6 +94,11 @@ async def answer_stream(conversation_id: int, question: str) -> AsyncIterator[tu
             hits, retrieve_stats = await retrieve(db, conv.kb_id, query)
             stats.update(retrieve_stats)
             hits = build_context(hits, settings.max_context_chars)
+            logger.info(
+                f"[conv {conversation_id}] 检索「{query[:40]}」：候选 {stats.get('candidates', 0)} → 上下文 {len(hits)} 段，"
+                f"检索 {stats.get('retrieve_ms')}ms，重排 {stats.get('rerank_ms')}ms"
+                + ("（重排失败，已退回 RRF）" if "rerank_error" in stats else "")
+            )
             citations = citation_payload(hits)
             yield "citations", {"citations": citations, "query": query}
 
@@ -130,6 +135,10 @@ async def answer_stream(conversation_id: int, question: str) -> AsyncIterator[tu
             yield "error", {"message": stats["error"]}
 
         stats["total_ms"] = round((time.perf_counter() - t0) * 1000)
+        logger.info(
+            f"[conv {conversation_id}] 回答完成：首字 {stats.get('first_token_ms')}ms，总耗时 {stats['total_ms']}ms，"
+            f"tokens {stats.get('prompt_tokens')}/{stats.get('completion_tokens')}"
+        )
         msg = Message(
             conversation_id=conversation_id,
             role="assistant",

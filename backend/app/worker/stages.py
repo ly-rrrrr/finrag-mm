@@ -28,7 +28,23 @@ def parse_stage(ctx: IngestContext) -> None:
         tables=sum(b.kind == "table" for b in parsed.blocks),
         **parsed.stats,
     )
-    ctx.report(1.0, f"解析完成：{len(parsed.blocks)} 个内容块")
+    route = ""
+    if parsed.stats.get("pages_docling"):
+        labels = {
+            "table": "表格",
+            "numeric_table": "数字报表",
+            "scanned": "扫描",
+            "multi_column": "多栏",
+            "forced": "强制",
+        }
+        reasons = "、".join(
+            f"{labels.get(k, k)} {v}" for k, v in parsed.stats.get("route_reasons", {}).items()
+        )
+        route = f"（Docling {parsed.stats['pages_docling']} 页：{reasons}）"
+    elif parsed.stats.get("docling_unavailable"):
+        route = f"（Docling 不可用：{parsed.stats['docling_unavailable']}）"
+    pages = f"{parsed.page_count} 页{route}，" if parsed.page_count else ""
+    ctx.report(1.0, f"解析完成：{pages}{len(parsed.blocks)} 个内容块，表格 {ctx.stats['tables']} 个")
 
 
 def _keep_image(block: Block) -> bool:
@@ -114,7 +130,12 @@ def caption_stage(ctx: IngestContext) -> None:
         for i in indices:
             parsed.blocks[i].text = f"[图片] {caption}" if caption else ""
     ctx.stats["images_described"] = sum(1 for sha in by_sha if captions.get(sha))
-    ctx.report(1.0, "图片描述完成")
+    st = ctx.stats
+    ctx.report(
+        1.0,
+        f"图片描述完成：共 {st['images_total']} 张，过滤小图 {st['images_filtered']}，"
+        f"复用缓存 {st['images_cached']}，调用 VLM {st.get('vlm_calls', 0)} 次，有效描述 {st['images_described']}",
+    )
 
 
 def chunk_stage(ctx: IngestContext) -> None:
