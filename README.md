@@ -86,6 +86,18 @@ docling-tools models download -o data/models/docling layout tableformer picture_
 
 打开 <http://localhost:8080>，用 `.env` 里的 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 登录。
 
+Windows 上也可以直接双击脚本：
+
+| 脚本 | 作用 |
+| --- | --- |
+| `start.bat` | 一键启动：必要时先拉起 Docker Desktop，等后端就绪后自动打开页面；`start.bat build` 在 `git pull` 后重新构建 |
+| `stop.bat` | 停止并移除容器（`docker compose down`），数据保存在数据卷里不会丢 |
+| `logs.bat` | 查看后端和 Worker 的实时日志；`logs.bat worker` 只看某个服务 |
+
+macOS / Linux 用 `./start.sh`（`./start.sh build` 重新构建），停止用 `docker compose down`。
+
+> 注意：`docker compose down -v` 会连同数据卷一起删除（数据库、向量、上传文件全部清空），只在想彻底重置时使用。
+
 | 服务 | 地址 |
 | --- | --- |
 | 前端 | http://localhost:8080 |
