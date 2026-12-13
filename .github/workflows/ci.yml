@@ -40,6 +40,10 @@ jobs:
           uv run alembic downgrade base
       - name: Tests
         run: uv run pytest -q
+      - name: 只装生产依赖时也能导入 API 和 Worker（防止依赖只在 dev 组里碰巧存在）
+        run: |
+          UV_PROJECT_ENVIRONMENT=/tmp/prod uv sync --locked --no-dev
+          /tmp/prod/bin/python -c "import app.main, app.worker.tasks, kombu.transport.redis"
 
   frontend:
     runs-on: ubuntu-latest

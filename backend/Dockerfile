@@ -19,6 +19,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev
+# 构建期自检：生产依赖（不含 dev）下 API 与 Worker 的关键模块都能导入
+RUN python -c "import app.main, app.worker.tasks, kombu.transport.redis"
 
 EXPOSE 8000
 # API：启动前执行数据库迁移；Worker 在 docker-compose 里覆盖 command
