@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from loguru import logger
+
 
 @dataclass
 class ImageRef:
@@ -89,57 +91,117 @@ def markdown_to_blocks(md: str, page: int | None = None) -> list[Block]:
     return blocks
 
 
-def parse_pdf(path: Path, progress: ProgressFn | None = None) -> ParsedDocument:
+def _fast_page_blocks(doc, index: int, seen_xrefs: set[int], stats: dict) -> list[Block]:
+    """PyMuPDF4LLM 解析单页：Markdown 文本 + 单独抽取的图片。"""
     import pymupdf
     import pymupdf4llm
 
+    page = doc[index]
+    md = pymupdf4llm.to_markdown(
+        doc, pages=[index], write_images=False, embed_images=False, show_progress=False, ignore_images=True
+    )
+    blocks = markdown_to_blocks(md, page=index + 1)
+
+    page_area = max(page.rect.width * page.rect.height, 1.0)
+    for info in page.get_image_info(xrefs=True):
+        xref = info.get("xref") or 0
+        stats["images_found"] = stats.get("images_found", 0) + 1
+        if xref <= 0:
+            continue
+        if xref in seen_xrefs:  # 同一图片对象在多页出现（页眉 logo 等），只处理一次
+            stats["images_repeated"] = stats.get("images_repeated", 0) + 1
+            continue
+        seen_xrefs.add(xref)
+        x0, y0, x1, y1 = info["bbox"]
+        area_ratio = max(0.0, (x1 - x0) * (y1 - y0)) / page_area
+        try:
+            extracted = doc.extract_image(xref)
+        except Exception:  # noqa: BLE001 - 个别损坏的图片对象跳过
+            continue
+        if not extracted or not extracted.get("image"):
+            continue
+        data, ext = extracted["image"], extracted.get("ext", "png")
+        if ext not in ("png", "jpeg", "jpg"):
+            # JPX / JBIG2 等格式 VLM 不认识，统一转 PNG
+            pix = pymupdf.Pixmap(doc, xref)
+            if pix.n - pix.alpha >= 4:
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            data, ext = pix.tobytes("png"), "png"
+        image = ImageRef(
+            data=data,
+            mime="image/jpeg" if ext in ("jpeg", "jpg") else "image/png",
+            width=int(info.get("width", 0)),
+            height=int(info.get("height", 0)),
+            area_ratio=round(area_ratio, 4),
+        )
+        blocks.append(Block("image", "", index + 1, image=image))
+    return blocks
+
+
+def parse_pdf(path: Path, progress: ProgressFn | None = None, mode: str | None = None) -> ParsedDocument:
+    import time
+
+    import pymupdf
+
+    from app.core.config import get_settings
+    from app.ingest import docling_parser
+    from app.ingest.pdf_router import DOCLING, route_pages
+
+    settings = get_settings()
+    mode = mode or settings.pdf_parser
     doc = pymupdf.open(path)
     page_count = doc.page_count
-    blocks: list[Block] = []
-    seen_xrefs: set[int] = set()
-    stats = {"images_found": 0, "images_repeated": 0}
-    for i, page in enumerate(doc):
-        md = pymupdf4llm.to_markdown(
-            doc, pages=[i], write_images=False, embed_images=False, show_progress=False, ignore_images=True
-        )
-        blocks.extend(markdown_to_blocks(md, page=i + 1))
+    stats: dict = {"images_found": 0, "images_repeated": 0}
 
-        page_area = max(page.rect.width * page.rect.height, 1.0)
-        for info in page.get_image_info(xrefs=True):
-            xref = info.get("xref") or 0
-            stats["images_found"] += 1
-            if xref <= 0:
-                continue
-            if xref in seen_xrefs:  # 同一图片对象在多页出现（页眉 logo 等），只处理一次
-                stats["images_repeated"] += 1
-                continue
-            seen_xrefs.add(xref)
-            x0, y0, x1, y1 = info["bbox"]
-            area_ratio = max(0.0, (x1 - x0) * (y1 - y0)) / page_area
-            try:
-                extracted = doc.extract_image(xref)
-            except Exception:  # noqa: BLE001 - 个别损坏的图片对象跳过
-                continue
-            if not extracted or not extracted.get("image"):
-                continue
-            data, ext = extracted["image"], extracted.get("ext", "png")
-            if ext not in ("png", "jpeg", "jpg"):
-                # JPX / JBIG2 等格式 VLM 不认识，统一转 PNG
-                pix = pymupdf.Pixmap(doc, xref)
-                if pix.n - pix.alpha >= 4:
-                    pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-                data, ext = pix.tobytes("png"), "png"
-            image = ImageRef(
-                data=data,
-                mime="image/jpeg" if ext in ("jpeg", "jpg") else "image/png",
-                width=int(info.get("width", 0)),
-                height=int(info.get("height", 0)),
-                area_ratio=round(area_ratio, 4),
-            )
-            blocks.append(Block("image", "", i + 1, image=image))
+    routes = route_pages(doc, mode)
+    docling_pages = [r.page for r in routes if r.engine == DOCLING]
+    if docling_pages and (reason := docling_parser.unavailable_reason()):
+        stats["docling_unavailable"] = reason
+        docling_pages = []
+    reasons: dict[str, int] = {}
+    for r in routes:
+        if r.page in docling_pages:
+            for reason in r.reasons:
+                reasons[reason] = reasons.get(reason, 0) + 1
+    stats.update(pages_fast=page_count - len(docling_pages), pages_docling=len(docling_pages))
+    if reasons:
+        stats["route_reasons"] = reasons
+
+    # 进度按"工作量"计：Docling 页按 4 倍权重
+    total = (page_count - len(docling_pages)) + 4 * len(docling_pages) or 1
+    done = 0
+    by_page: dict[int, list[Block]] = {}
+    seen_xrefs: set[int] = set()
+    docling_set = set(docling_pages)
+    for i in range(page_count):
+        if i + 1 in docling_set:
+            continue
+        by_page[i + 1] = _fast_page_blocks(doc, i, seen_xrefs, stats)
+        done += 1
         if progress:
-            progress((i + 1) / page_count)
+            progress(done / total)
+
+    if docling_pages:
+        t0 = time.perf_counter()
+        scanned = {r.page for r in routes if "scanned" in r.reasons}
+        batch = max(1, settings.docling_batch_pages)
+        for start in range(0, len(docling_pages), batch):
+            pages = docling_pages[start : start + batch]
+            # 只有含扫描页的批次才开 OCR，OCR 在 CPU 上很慢
+            try:
+                by_page.update(docling_parser.convert_pages(doc, pages, ocr=bool(scanned & set(pages))))
+            except Exception as exc:  # noqa: BLE001 - Docling 出错时这批页退回快速解析，不让整份文档失败
+                logger.warning(f"Docling 解析失败，第 {pages} 页改用 PyMuPDF4LLM: {exc}")
+                stats["docling_errors"] = stats.get("docling_errors", 0) + len(pages)
+                for p in pages:
+                    by_page[p] = _fast_page_blocks(doc, p - 1, seen_xrefs, stats)
+            done += 4 * len(pages)
+            if progress:
+                progress(done / total)
+        stats["docling_sec"] = round(time.perf_counter() - t0, 2)
+
     doc.close()
+    blocks = [b for p in range(1, page_count + 1) for b in by_page.get(p, [])]
     return ParsedDocument(blocks, page_count, stats)
 
 

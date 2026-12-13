@@ -24,7 +24,7 @@ export interface IngestJob {
   progress: number
   message: string | null
   cancel_requested: boolean
-  stats: Record<string, number>
+  stats: Record<string, unknown>
   started_at: string | null
   finished_at: string | null
 }

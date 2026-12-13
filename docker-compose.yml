@@ -65,13 +65,24 @@ services:
       qdrant: { condition: service_started }
 
   worker:
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        INSTALL_DOCLING: "${INSTALL_DOCLING:-true}"
+        # 构建时下载 torch / docling 如需代理，与运行时共用 MODEL_PROXY
+        HTTP_PROXY: ${MODEL_PROXY:-}
+        HTTPS_PROXY: ${MODEL_PROXY:-}
     command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=${WORKER_CONCURRENCY:-2}
     env_file: .env
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      # 本机已下载的 Docling 模型只读挂载进容器，离线加载，不访问 HuggingFace
+      DOCLING_ARTIFACTS_PATH: /models/docling
+      HF_HUB_OFFLINE: "1"
     volumes:
       - uploads:/data/uploads
-    # M2 接入本机 MinerU 时通过 host.docker.internal 访问宿主机服务
+      - ./data/models/docling:/models/docling:ro
+    # 访问宿主机上的服务（代理、MinerU）
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:

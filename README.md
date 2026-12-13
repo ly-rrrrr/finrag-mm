@@ -28,7 +28,7 @@ flowchart LR
 
 | 阶段 | 做什么 | 关键设计 |
 | --- | --- | --- |
-| 解析 | PDF（PyMuPDF4LLM）、Word、PPT、Excel、Markdown、图片统一成 Block 序列 | 保留标题层级；表格转 Markdown；同一图片对象跨页出现（页眉 logo）只抽一次 |
+| 解析 | PDF 按页路由：简单页 PyMuPDF4LLM，表格 / 数字报表 / 扫描 / 多栏页 Docling；Word、PPT、Excel、Markdown、图片统一成 Block 序列 | 路由判定每页不到 1 毫秒；Docling 只转换被路由的页（8 页一批，可取消），出错时这批退回快速解析；保留标题层级，表格转 Markdown，页眉页脚与重复 logo 去掉 |
 | 图片描述 | VLM 把图表 / 表格截图转成文字 | 面积占比 < 4% 或短边 < 80px 的小图直接过滤；按图片 sha256 缓存描述，跨文档复用；线程池并发调用 |
 | 切块 | 结构感知的父子块 | 父块不跨章节（~1800 字）；子块按句切分并整句重叠（~450 字）；表格、图片描述单独成块，长表格按行拆并重复表头 |
 | 向量化 | 稠密：jina-embeddings-v3；稀疏：jieba 分词 + BM25 词频 | 稀疏向量的 IDF 由 Qdrant 服务端统计，不用自己维护倒排索引 |
@@ -59,7 +59,7 @@ flowchart LR
 | 数据库 | PostgreSQL 16 + SQLAlchemy 2（async）+ Alembic | JSONB 存入库配置和统计；迁移可回滚，CI 中校验模型与迁移一致 |
 | 任务队列 | Celery + Redis | 重试、撤销、`acks_late` 防丢任务；跑在 Linux 容器里 |
 | 向量库 | Qdrant | 原生混合检索（dense + sparse + RRF）、payload 过滤、多向量（为视觉检索预留） |
-| 文档解析 | PyMuPDF4LLM（当前）；Docling / MinerU（M3 对比） | PyMuPDF4LLM 纯本地、无需下载模型、速度快，能识别标题和表格，先保证链路完整；M3 用评测集对比三者再定默认 |
+| 文档解析 | PyMuPDF4LLM + Docling 按页路由 | 年报里大部分是纯文字页，PyMuPDF4LLM 每页 < 0.5 秒；表格、扫描、多栏页交给版面与表格识别更准的 Docling（CPU 每页约 2 秒），慢的解析只花在需要的页上。模型本地离线加载 |
 | 模型 | 生成 deepseek-v4-flash、VLM qwen3.5-35b-a3b、Embedding jina-embeddings-v3、Rerank gte-rerank-v2 | 通过 OpenAI 兼容网关调用，按性价比选择，全部可在 `.env` 中替换 |
 | 编排与观测（M3） | LangGraph + Langfuse | 多步 / 自适应检索流程；每次问答的检索、重排、生成耗时与成本可追踪 |
 | 前端 | Vue 3 + TypeScript + Vite + Element Plus + Pinia | 组合式 API + 类型检查；管理后台类组件齐全 |
@@ -74,6 +74,15 @@ cp .env.example .env
 # 编辑 .env：至少填写 JWT_SECRET（32 位以上）和 LLM_API_KEY
 docker compose up -d --build
 ```
+
+Docling 模型需预先下载到 `data/models/docling`（约 760 MB，Worker 容器只读挂载、离线加载）：
+
+```bash
+pip install docling
+docling-tools models download -o data/models/docling layout tableformer picture_classifier rapidocr
+```
+
+没有下载模型时，PDF 会全部走 PyMuPDF4LLM，入库统计里会注明 "Docling 不可用"。
 
 打开 <http://localhost:8080>，用 `.env` 里的 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 登录。
 
@@ -156,7 +165,7 @@ docker-compose.yml
 
 - [x] **M1 骨架**：认证、知识库与文档管理、可取消的异步入库任务、前端管理页、CI、Docker Compose
 - [x] **M2 完整可用版**：多格式解析、图片过滤与描述缓存、父子块、混合检索 + Rerank、流式问答带引用、问答页
-- [ ] **M3 优化与评测**：视觉检索（页面截图多向量）、Docling / MinerU 解析对比、LangGraph 自适应检索、Langfuse 追踪；在 ViDoRe V3 金融子集 + FinRAGBench-V 中文子集（约 20 题）上量化各项改动
+- [ ] **M3 优化与评测**：视觉检索（页面截图多向量）、MinerU 接入与解析器对比、LangGraph 自适应检索、Langfuse 追踪；在 ViDoRe V3 金融子集 + FinRAGBench-V 中文子集（约 20 题）上量化各项改动
 
 ## 数据与隐私
 

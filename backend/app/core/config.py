@@ -60,6 +60,11 @@ class Settings(BaseSettings):
     rerank_model: str = "gte-rerank-v2"
 
     # —— 入库 ——
+    # PDF 解析：auto = 按页路由（简单页 PyMuPDF4LLM，表格 / 扫描 / 多栏页 Docling）；fast = 全部 PyMuPDF4LLM；
+    # docling = 全部 Docling。Docling 未安装或模型目录不可用时自动退回 fast
+    pdf_parser: str = "auto"
+    docling_artifacts_path: str | None = None
+    docling_batch_pages: int = 8
     # 图片过滤：面积占页面比例低于阈值、或短边像素过小的图片（logo、图标、装饰线）不送 VLM
     image_min_area_ratio: float = 0.04
     image_min_side_px: int = 80

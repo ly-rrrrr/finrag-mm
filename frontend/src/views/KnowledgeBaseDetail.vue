@@ -32,6 +32,12 @@ const JOB_TAG: Record<JobStatus, { text: string; type: 'info' | 'primary' | 'suc
 // 后端用 JSONB 存统计，键顺序不保证，这里按入库流程排序展示
 const STAT_LABEL: [string, string][] = [
   ['pages', '页数'],
+  ['pages_fast', '快速解析页'],
+  ['pages_docling', 'Docling 解析页'],
+  ['route_reasons', '走 Docling 的原因'],
+  ['docling_errors', 'Docling 失败页（已退回）'],
+  ['docling_unavailable', 'Docling 不可用'],
+  ['docling_sec', 'Docling 耗时（秒）'],
   ['blocks', '内容块'],
   ['tables', '表格'],
   ['images_found', '图片出现次数'],
@@ -49,8 +55,25 @@ const STAT_LABEL: [string, string][] = [
   ['embedding_calls', 'Embedding 调用'],
 ]
 
-function statRows(stats: Record<string, number | string>) {
-  const rows = STAT_LABEL.filter(([key]) => key in stats).map(([key, label]) => ({ label, value: String(stats[key]) }))
+const REASON_LABEL: Record<string, string> = {
+  table: '表格',
+  numeric_table: '数字报表',
+  scanned: '扫描页',
+  multi_column: '多栏',
+  forced: '强制',
+}
+
+function formatStat(value: unknown) {
+  if (value && typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>)
+      .map(([k, v]) => `${REASON_LABEL[k] ?? k} ${v}`)
+      .join('、')
+  }
+  return String(value)
+}
+
+function statRows(stats: Record<string, unknown>) {
+  const rows = STAT_LABEL.filter(([key]) => key in stats).map(([key, label]) => ({ label, value: formatStat(stats[key]) }))
   for (const stage of Object.keys(STAGE_LABEL)) {
     const value = stats[`${stage}_sec`]
     if (value !== undefined) rows.push({ label: `${STAGE_LABEL[stage]}耗时`, value: `${value} s` })
