@@ -65,6 +65,7 @@ async def retrieve(
     rerank: bool = True,
     extra_queries: list[str] | None = None,
     candidates: int | None = None,
+    rerank_model: str | None = None,
 ) -> tuple[list[Hit], dict]:
     """mode: hybrid（稠密 + 稀疏 RRF）| dense | sparse；rerank=False 时直接取融合排序的前 top_n（消融实验用）。
 
@@ -106,6 +107,7 @@ async def retrieve(
                     for c, f, _ in ordered
                 ],
                 top_n=top_n,
+                model=rerank_model,
             )
             selected = [(ordered[i], score) for i, score in ranked]
         except Exception as exc:  # noqa: BLE001 - Rerank 不可用时退化为 RRF 排序，问答不中断

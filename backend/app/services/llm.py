@@ -58,14 +58,16 @@ async def aembed_query(text: str) -> list[float]:
     return resp.data[0].embedding
 
 
-async def arerank(query: str, documents: list[str], top_n: int) -> list[tuple[int, float]]:
+async def arerank(
+    query: str, documents: list[str], top_n: int, model: str | None = None
+) -> list[tuple[int, float]]:
     """调用 /rerank，返回 [(原始下标, 分数)]，按分数降序。gte-rerank-v2 必须传 top_n。"""
     s = get_settings()
     async with httpx.AsyncClient(timeout=s.llm_timeout) as client:
         resp = await client.post(
             f"{s.llm_base_url.rstrip('/')}/rerank",
             headers={"Authorization": f"Bearer {_api_key()}"},
-            json={"model": s.rerank_model, "query": query, "documents": documents, "top_n": top_n},
+            json={"model": model or s.rerank_model, "query": query, "documents": documents, "top_n": top_n},
         )
         resp.raise_for_status()
     results = resp.json().get("results", [])

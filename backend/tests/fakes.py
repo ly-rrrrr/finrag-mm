@@ -74,7 +74,9 @@ class FakeLLM:
     async def aembed_query(self, text: str) -> list[float]:
         return fake_vector(text)
 
-    async def arerank(self, query: str, documents: list[str], top_n: int) -> list[tuple[int, float]]:
+    async def arerank(
+        self, query: str, documents: list[str], top_n: int, model: str | None = None
+    ) -> list[tuple[int, float]]:
         if self.rerank_error:
             raise self.rerank_error
         q = set(query)

@@ -212,6 +212,7 @@ def cmd_run(args) -> None:
         "rerank": not args.no_rerank,
         "top_n": args.top_n,
         "candidates": args.candidates,
+        "rerank_model": args.rerank_model,
         "agentic": args.agentic,
     }
     rows = []
