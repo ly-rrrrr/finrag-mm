@@ -94,6 +94,9 @@ class RetrievalOptions(BaseModel):
     mode: Literal["hybrid", "dense", "sparse"] = "hybrid"
     rerank: bool = True
     top_n: int | None = Field(default=None, ge=1, le=50)
+    candidates: int | None = Field(
+        default=None, ge=5, le=200
+    )  # 精排前召回多少条；None 用 RETRIEVE_CANDIDATES
     agentic: bool | None = None  # 自适应补检；None 表示用服务端配置 AGENTIC_RETRIEVAL
 
 

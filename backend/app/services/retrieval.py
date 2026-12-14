@@ -64,6 +64,7 @@ async def retrieve(
     mode: str = "hybrid",
     rerank: bool = True,
     extra_queries: list[str] | None = None,
+    candidates: int | None = None,
 ) -> tuple[list[Hit], dict]:
     """mode: hybrid（稠密 + 稀疏 RRF）| dense | sparse；rerank=False 时直接取融合排序的前 top_n（消融实验用）。
 
@@ -77,7 +78,7 @@ async def retrieve(
         stats["queries"] = queries
 
     t0 = time.perf_counter()
-    limit = settings.retrieve_candidates
+    limit = candidates or settings.retrieve_candidates
     results = await asyncio.gather(*(_recall(kb_id, q, mode, limit) for q in queries))
     points = _interleave(list(results), limit * 2 if len(queries) > 1 else limit)
     stats["retrieve_ms"] = round((time.perf_counter() - t0) * 1000)

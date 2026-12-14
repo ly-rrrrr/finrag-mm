@@ -211,6 +211,7 @@ def cmd_run(args) -> None:
         "mode": args.mode,
         "rerank": not args.no_rerank,
         "top_n": args.top_n,
+        "candidates": args.candidates,
         "agentic": args.agentic,
     }
     rows = []
@@ -609,6 +610,9 @@ def main() -> None:
     p.add_argument("--mode", choices=["hybrid", "dense", "sparse"], default="hybrid")
     p.add_argument("--no-rerank", action="store_true")
     p.add_argument("--top-n", type=int, default=8)
+    p.add_argument(
+        "--candidates", type=int, default=None, help="精排前召回条数，默认用服务端 RETRIEVE_CANDIDATES(30)"
+    )
     agentic = p.add_mutually_exclusive_group()
     agentic.add_argument(
         "--agentic", dest="agentic", action="store_const", const=True, help="打开自适应补检（消融对比用）"

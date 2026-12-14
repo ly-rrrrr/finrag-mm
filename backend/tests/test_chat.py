@@ -51,6 +51,12 @@ async def test_search_returns_reranked_hits_with_parent_context(auth_client, kb_
     assert top["filename"] == "招商银行2024年报.pdf"
     assert top["page_start"] == 2
     assert len(top["context"]) >= len(top["content"])  # 父块回填
+    assert body["stats"]["recall"][0]["file"] == "招商银行2024年报.pdf"  # 精排前召回明细，评测用
+
+    few = await auth_client.post(
+        f"/api/knowledge-bases/{kb_with_doc}/search", json={"query": "不良贷款率是多少", "candidates": 5}
+    )
+    assert few.json()["stats"]["candidates"] <= 5
 
 
 async def test_ask_streams_citations_answer_and_persists(auth_client, kb_with_doc, fake_llm):
