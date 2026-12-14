@@ -55,7 +55,10 @@ def parse_stage(ctx: IngestContext) -> None:
         route = f"（Docling {parsed.stats['pages_docling']} 页：{reasons}）"
     elif parsed.stats.get("parser") == "mineru":
         ocr = "，文字层乱码已改用 OCR" if parsed.stats.get("text_layer_garbled") else ""
-        route = f"（MinerU {parsed.stats.get('mineru_sec', '?')} 秒{ocr}）"
+        took = (
+            "复用缓存" if parsed.stats.get("mineru_cached") else f"{parsed.stats.get('mineru_sec', '?')} 秒"
+        )
+        route = f"（MinerU {took}{ocr}）"
     elif parsed.stats.get("mineru_error"):
         route = "（MinerU 不可用，已改用快速解析）"
     elif parsed.stats.get("docling_unavailable"):

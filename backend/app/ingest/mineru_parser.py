@@ -270,6 +270,18 @@ def parse_pdf_with_mineru(path, progress=None, stats: dict | None = None) -> tup
     ocr_mode = "ocr" if garbled >= s.garbled_text_threshold else "auto"
     if stats is not None and ocr_mode == "ocr":
         stats["text_layer_garbled"] = round(garbled, 3)
+    # 解析结果缓存：同一份文件、同样的解析参数只调用一次 MinerU。
+    # 我们自己的转换逻辑（表头合并、图片绑定等）在 zip_to_blocks 里，改了它重新入库也不用重跑 MinerU
+    import hashlib
+
+    from app.ingest.mineru_client import _sha256
+
+    key = hashlib.sha256(f"{_sha256(path)}|{s.mineru_tier}|{ocr_mode}".encode()).hexdigest()
+    cache = s.upload_dir / "mineru_cache" / f"{key}.zip"
+    if s.mineru_cache and cache.exists():
+        if stats is not None:
+            stats["mineru_cached"] = True
+        return zip_to_blocks(cache.read_bytes(), stats)
     t0 = time.perf_counter()
 
     def on_status(_status: str) -> None:
@@ -287,6 +299,14 @@ def parse_pdf_with_mineru(path, progress=None, stats: dict | None = None) -> tup
     )
     if stats is not None:
         stats["mineru_sec"] = round(time.perf_counter() - t0, 2)
+    if s.mineru_cache:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(cache)
+        except OSError:
+            pass  # 缓存写不进去不影响本次入库
     return zip_to_blocks(data, stats)
 
 

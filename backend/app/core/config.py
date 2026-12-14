@@ -77,6 +77,7 @@ class Settings(BaseSettings):
     mineru_api_key: str | None = None
     mineru_timeout: int = 3600
     mineru_sec_per_page: float = 2.0  # 只用来估算进度条
+    mineru_cache: bool = True  # 按 文件哈希 + 档位 + OCR 模式 缓存 MinerU 结果，重新入库不再重复解析
     # 文字层乱码比例超过它就让 MinerU 走 OCR（德勤那份报告约 75%，正常文档 < 1%）
     garbled_text_threshold: float = 0.1
     docling_artifacts_path: str | None = None

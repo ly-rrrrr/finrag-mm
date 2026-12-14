@@ -46,6 +46,7 @@ const STAT_LABEL: [string, string][] = [
   ['context_calls', '上下文增强调用 LLM'],
   ['context_cached', '上下文复用缓存'],
   ['context_failed', '上下文生成失败'],
+  ['mineru_cached', 'MinerU 结果复用缓存'],
   ['text_layer_garbled', '文字层乱码比例（已强制 OCR）'],
   ['mineru_error', 'MinerU 失败（已退回快速解析）'],
   ['pages_docling', 'Docling 解析页'],

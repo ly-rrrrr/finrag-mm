@@ -359,3 +359,31 @@ def test_garbled_text_layer_forces_ocr(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         mineru_parser.parse_pdf_with_mineru(make_report_pdf(tmp_path / "r.pdf"), stats=stats)
     assert seen["ocr_mode"] == "ocr" and stats["text_layer_garbled"] == 0.75
+
+
+def test_mineru_result_is_cached_by_file_and_options(tmp_path, monkeypatch):
+    from app.ingest import mineru_client, mineru_parser
+    from tests.samples import make_report_pdf
+
+    monkeypatch.setattr(get_settings(), "upload_dir", tmp_path / "up")
+    calls = []
+
+    def fake_zip(path, api_url, **kw):
+        calls.append(kw["ocr_mode"])
+        raise RuntimeError("stop")  # 首次调用失败：不应写缓存
+
+    monkeypatch.setattr(mineru_client, "parse_to_zip", fake_zip)
+    pdf = make_report_pdf(tmp_path / "r.pdf")
+    with pytest.raises(RuntimeError):
+        mineru_parser.parse_pdf_with_mineru(pdf)
+    assert not (tmp_path / "up" / "mineru_cache").exists()
+
+    data = _result_zip()
+    monkeypatch.setattr(mineru_client, "parse_to_zip", lambda path, api_url, **kw: calls.append(kw) or data)
+    first_stats: dict = {}
+    blocks1 = mineru_parser.parse_pdf_with_mineru(pdf, stats=first_stats)
+    second_stats: dict = {}
+    blocks2 = mineru_parser.parse_pdf_with_mineru(pdf, stats=second_stats)
+    assert len(calls) == 2  # 第二次命中缓存，没有再调 MinerU
+    assert "mineru_sec" in first_stats and second_stats.get("mineru_cached")
+    assert [b.text for b in blocks1[0]] == [b.text for b in blocks2[0]]
