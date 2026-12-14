@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     # Docling 未安装或模型目录不可用时自动退回 fast
     pdf_parser: str = "auto"
     # MinerU 本地服务（data/mineru-venv 里的 mineru-api，start.bat 负责启动）。容器内通过 host.docker.internal 访问
-    mineru_api_url: str = "http://host.docker.internal:8000"
+    mineru_api_url: str = "http://host.docker.internal:8010"
     mineru_tier: str = (
         "basic"  # basic = 版面 + OCR + 表格小模型（CPU 可用）；standard 额外加载 1.2B VLM，CPU 上很慢
     )

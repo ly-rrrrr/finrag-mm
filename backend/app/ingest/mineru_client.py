@@ -6,7 +6,7 @@
 
 也可以单独运行，用来在本机测试 MinerU 的速度和解析结果：
 
-    python backend/app/ingest/mineru_client.py 某份.pdf --api http://127.0.0.1:8000 --out data/mineru_test
+    python backend/app/ingest/mineru_client.py 某份.pdf --api http://127.0.0.1:8010 --out data/mineru_test
 """
 
 from __future__ import annotations
@@ -111,7 +111,7 @@ def _main() -> None:
 
     p = argparse.ArgumentParser(description="用本机 mineru-api 解析文件并计时")
     p.add_argument("files", nargs="+")
-    p.add_argument("--api", default="http://127.0.0.1:8000")
+    p.add_argument("--api", default="http://127.0.0.1:8010")
     p.add_argument("--tier", default="basic")
     p.add_argument("--out", default="data/mineru_test")
     args = p.parse_args()
