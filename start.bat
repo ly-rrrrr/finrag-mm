@@ -31,7 +31,9 @@ echo 正在启动 MinerU 解析服务（端口 8010）...
 set PYTHONUTF8=1
 set "MINERU_MODEL_BASE_DIR=%~dp0data\models\mineru"
 set MINERU_MODEL_SOURCE=local
-set MINERU_MODEL_ONNX_DEVICE=cpu
+rem 推理设备：cpu 或 gpu（DirectML，可用 Intel Arc 等核显）。实测更快的那个作为默认
+if not defined MINERU_DEVICE set MINERU_DEVICE=cpu
+set MINERU_MODEL_ONNX_DEVICE=%MINERU_DEVICE%
 rem concurrency 2：单个解析任务只用 4-5 个核，两份文档并行更快（对应 Worker 并发 2）
 start "mineru-api" /min "%~dp0data\mineru-venv\Scripts\mineru-api.exe" --host 0.0.0.0 --port 8010 --tier basic --concurrency 2 --preload-models
 :mineru_done
@@ -41,6 +43,8 @@ if /i "%~1"=="build" set BUILD=--build
 if defined BUILD echo 正在重新构建镜像，第一次可能需要十几分钟...
 docker compose up -d %BUILD%
 if errorlevel 1 goto compose_failed
+rem 重新构建后，旧镜像会变成无标签的"悬空镜像"，清掉以免占磁盘（只删无标签镜像，不影响在用的）
+if defined BUILD docker image prune -f >nul
 
 echo 等待后端就绪...
 set /a tries=0

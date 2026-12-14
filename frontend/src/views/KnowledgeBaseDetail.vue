@@ -33,6 +33,9 @@ const JOB_TAG: Record<JobStatus, { text: string; type: 'info' | 'primary' | 'suc
 const STAT_LABEL: [string, string][] = [
   ['pages', '页数'],
   ['pages_fast', '快速解析页'],
+  ['parser', '解析器'],
+  ['mineru_sec', 'MinerU 耗时（秒）'],
+  ['mineru_error', 'MinerU 失败（已退回快速解析）'],
   ['pages_docling', 'Docling 解析页'],
   ['route_reasons', '走 Docling 的原因'],
   ['docling_errors', 'Docling 失败页（已退回）'],
@@ -40,6 +43,8 @@ const STAT_LABEL: [string, string][] = [
   ['docling_sec', 'Docling 耗时（秒）'],
   ['blocks', '内容块'],
   ['tables', '表格'],
+  ['tables_continued', '跨页续表（已拼接）'],
+  ['images', 'MinerU 裁出的图片'],
   ['images_found', '图片出现次数'],
   ['images_repeated', '重复出现（跳过）'],
   ['vector_charts', '矢量图表（渲染成图）'],
@@ -81,6 +86,35 @@ function statRows(stats: Record<string, unknown>) {
     if (value !== undefined) rows.push({ label: `${STAGE_LABEL[stage]}耗时`, value: `${value} s` })
   }
   return rows
+}
+
+// 入库耗时：进行中的任务每秒刷新（相对开始时间），结束的任务显示总耗时
+const now = ref(Date.now())
+const clock = window.setInterval(() => (now.value = Date.now()), 1000)
+onBeforeUnmount(() => window.clearInterval(clock))
+
+function formatDuration(ms: number) {
+  const sec = Math.max(0, Math.round(ms / 1000))
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  const mmss = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return h ? `${h}:${mmss}` : mmss
+}
+
+function elapsedText(doc: KbDocument) {
+  const job = doc.latest_job
+  if (!job?.started_at) return job?.status === 'queued' ? '等待中' : ''
+  const start = new Date(job.started_at).getTime()
+  const end = job.finished_at ? new Date(job.finished_at).getTime() : now.value
+  return formatDuration(end - start)
+}
+
+function timeTitle(doc: KbDocument) {
+  const job = doc.latest_job
+  if (!job?.started_at) return ''
+  const fmt = (t: string) => new Date(t).toLocaleString()
+  return `开始：${fmt(job.started_at)}` + (job.finished_at ? `\n结束：${fmt(job.finished_at)}` : '')
 }
 
 const isActive = (d: KbDocument) => d.latest_job?.status === 'queued' || d.latest_job?.status === 'running'
@@ -207,6 +241,11 @@ onBeforeUnmount(stopPolling)
           />
           <div class="stage" :title="row.latest_job.message ?? ''">{{ stageText(row) }}</div>
         </template>
+      </template>
+    </el-table-column>
+    <el-table-column label="入库耗时" width="100">
+      <template #default="{ row }">
+        <span :title="timeTitle(row)">{{ elapsedText(row) }}</span>
       </template>
     </el-table-column>
     <el-table-column prop="chunk_count" label="切块数" width="80" />

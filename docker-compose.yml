@@ -70,7 +70,7 @@ services:
     build:
       context: ./backend
       args:
-        INSTALL_DOCLING: "${INSTALL_DOCLING:-true}"
+        INSTALL_DOCLING: "${INSTALL_DOCLING:-false}"
         # 构建时下载 torch / docling 如需代理，与运行时共用 MODEL_PROXY
         HTTP_PROXY: ${MODEL_PROXY:-}
         HTTPS_PROXY: ${MODEL_PROXY:-}
