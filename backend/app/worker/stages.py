@@ -10,7 +10,7 @@ from loguru import logger
 from sqlalchemy import delete, select
 
 from app.core.config import get_settings
-from app.ingest.chunking import build_chunks, embedding_text
+from app.ingest.chunking import build_chunks, document_title, embedding_text
 from app.ingest.parsers import Block, ParsedDocument, parse_file
 from app.models import Chunk, ImageCaption
 from app.services import llm, sparse, vector_store
@@ -67,14 +67,14 @@ def _keep_image(block: Block) -> bool:
     return not (img.width and img.height and min(img.width, img.height) < s.image_min_side_px)
 
 
-def _heading_context(blocks: list[Block]) -> dict[int, str]:
-    """每个图片块所在的最近标题，作为 VLM 的上下文提示。"""
+def _image_context(blocks: list[Block]) -> dict[int, str]:
+    """每个图片块的上下文：所在章节 + 解析器找到的图表标题 / 资料来源，帮助 VLM 理解图的主题和单位。"""
     context, current = {}, ""
     for i, b in enumerate(blocks):
         if b.kind == "heading":
             current = b.text
         elif b.kind == "image":
-            context[i] = current
+            context[i] = " / ".join(x for x in (current, b.caption) if x)
     return context
 
 
@@ -109,7 +109,7 @@ def caption_stage(ctx: IngestContext) -> None:
         todo = []
 
     if todo:
-        context = _heading_context(parsed.blocks)
+        context = _image_context(parsed.blocks)
         failed = 0
         done = 0
         executor = ThreadPoolExecutor(max_workers=settings.vlm_concurrency)
@@ -195,7 +195,8 @@ def chunk_stage(ctx: IngestContext) -> None:
 def embed_stage(ctx: IngestContext) -> None:
     settings = get_settings()
     children: list[tuple[Chunk, str]] = ctx.data["children"]
-    texts = [embedding_text(heading, chunk.content) for chunk, heading in children]
+    title = document_title(ctx.document.filename)
+    texts = [embedding_text(heading, chunk.content, title) for chunk, heading in children]
     vectors: list[list[float]] = []
     batch = settings.embedding_batch_size
     for start in range(0, len(texts), batch):

@@ -1,0 +1,221 @@
+"""MinerU 接入、图表区域截图、表格 / 图片与标题绑定的测试。"""
+
+import io
+import json
+import zipfile
+
+import httpx
+import pymupdf
+import pytest
+
+from app.core.config import get_settings
+from app.ingest import mineru_client
+from app.ingest.chunking import build_chunks, document_title, embedding_text
+from app.ingest.mineru_parser import html_table_to_markdown, zip_to_blocks
+from app.ingest.parsers import Block, page_images, parse_file
+
+
+def _png(w: int = 300, h: int = 200) -> bytes:
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, w, h), False)
+    pix.set_rect(pix.irect, (30, 80, 200))
+    return pix.tobytes("png")
+
+
+def _result_zip() -> bytes:
+    content = {
+        "pages": [
+            {
+                "page_idx": 0,
+                "blocks": [
+                    {"type": "header", "content": "某银行 2023 年度报告"},
+                    {"type": "doc_title", "level": 1, "content": "第五节 财务报表"},
+                    {"type": "paragraph_title", "level": 2, "content": "5.1 信用风险"},
+                    {"type": "text", "content": "本集团按外部评级划分的债券投资如下。"},
+                    {
+                        "type": "table",
+                        "content": (
+                            "<table><tr><td rowspan=2>评级</td><td colspan=2>2023年</td></tr>"
+                            "<tr><td>本集团</td><td>本行</td></tr>"
+                            "<tr><td>AAA</td><td>1,234</td><td>1,126</td></tr></table>"
+                        ),
+                        "captions": [{"content": "表 12 债券投资按评级分布（单位：人民币百万元）"}],
+                        "footnotes": [{"content": "注：不含应计利息。"}],
+                    },
+                    {
+                        "type": "chart",
+                        "bbox": [0.1, 0.5, 0.9, 0.9],
+                        "content": "",
+                        "image_source": "images/chart1.png",
+                        "captions": [{"content": "图 3 不良贷款率走势"}],
+                        "footnotes": [{"content": "资料来源：公司公告"}],
+                    },
+                    {"type": "page_number", "content": "12"},
+                ],
+            },
+            {
+                "page_idx": 1,
+                "blocks": [
+                    {
+                        "type": "table",
+                        "continues_prev": True,
+                        "content": "| AA | 50 | 40 |\n|---|---|---|\n| A | 5 | 4 |",
+                    }
+                ],
+            },
+        ]
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("structured_content.json", json.dumps(content, ensure_ascii=False))
+        z.writestr("images/chart1.png", _png())
+    return buf.getvalue()
+
+
+def test_html_table_expands_merged_cells():
+    md = html_table_to_markdown(
+        "<table><tr><th rowspan=2>项目</th><th colspan=2>2023年</th></tr>"
+        "<tr><th>本集团</th><th>本行</th></tr><tr><td>AAA</td><td>1</td><td>2</td></tr></table>"
+    )
+    lines = md.splitlines()
+    assert lines[0] == "| 项目 | 2023年 | 2023年 |"
+    assert lines[2] == "| 项目 | 本集团 | 本行 |"  # 跨行的"项目"复制到第二行
+    assert lines[3] == "| AAA | 1 | 2 |"
+
+
+def test_zip_to_blocks_maps_structure_captions_and_continued_tables():
+    stats: dict = {}
+    blocks, pages = zip_to_blocks(_result_zip(), stats)
+    assert pages == 2
+    kinds = [(b.kind, b.page) for b in blocks]
+    assert kinds == [("heading", 1), ("heading", 1), ("text", 1), ("table", 1), ("image", 1)]
+    assert [b.level for b in blocks[:2]] == [1, 2]
+    table = blocks[3]
+    assert "表 12" in table.caption and "不含应计利息" in table.caption
+    assert table.text.splitlines()[-2:] == ["| AA | 50 | 40 |", "| A | 5 | 4 |"]  # 续表接上，去掉分隔行
+    image = blocks[4]
+    assert image.caption == "图 3 不良贷款率走势 资料来源：公司公告"
+    assert image.image.area_ratio == pytest.approx(0.32)
+    assert (image.image.width, image.image.height) == (300, 200)
+    assert stats["tables_continued"] == 1
+
+
+def test_mineru_client_protocol(tmp_path, monkeypatch):
+    pdf = tmp_path / "a.pdf"
+    pdf.write_bytes(b"%PDF-1.4 test")
+    calls = []
+    state = {"polls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "POST":
+            body = json.loads(request.content)
+            assert body["tier"] == "basic" and body["files"][0]["bytes"] == pdf.stat().st_size
+            return httpx.Response(
+                201,
+                json={
+                    "task_id": "t1",
+                    "status": "waiting-file",
+                    "files": [
+                        {"file_name": "a.pdf", "status": "waiting-file", "upload": {"url": "/v1/uploads/t1"}}
+                    ],
+                },
+            )
+        if request.method == "PUT":
+            assert request.content == pdf.read_bytes()
+            return httpx.Response(200, json={})
+        if request.url.path == "/v1/tasks/t1":
+            state["polls"] += 1
+            done = state["polls"] >= 2
+            file = {"file_name": "a.pdf", "status": "completed" if done else "running"}
+            if done:
+                file["result_url"] = "/v1/results/t1.zip"
+            return httpx.Response(200, json={"task_id": "t1", "status": file["status"], "files": [file]})
+        return httpx.Response(200, content=b"ZIPDATA")
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        mineru_client.httpx,
+        "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    monkeypatch.setattr(mineru_client.time, "sleep", lambda _s: None)
+    assert mineru_client.parse_to_zip(pdf, "http://mineru:8000", tier="basic") == b"ZIPDATA"
+    assert calls[:2] == [("POST", "/v1/tasks"), ("PUT", "/v1/uploads/t1")]
+    assert calls[-1] == ("GET", "/v1/results/t1.zip")
+
+
+def test_pdf_parser_mineru_falls_back_when_service_down(tmp_path, monkeypatch):
+    from tests.samples import make_report_pdf
+
+    monkeypatch.setattr(get_settings(), "mineru_api_url", "http://127.0.0.1:9")
+    parsed = parse_file(make_report_pdf(tmp_path / "r.pdf"), "pdf", pdf_mode="mineru")
+    assert parsed.stats.get("mineru_error")
+    assert any(b.kind == "table" for b in parsed.blocks)
+
+
+def _chart_page_pdf(path):
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_font(fontname="cjk", fontbuffer=pymupdf.Font("china-s").buffer)
+    page.insert_text((72, 100), "图 3 医疗行业并购数量（件）", fontname="cjk", fontsize=11)
+    page.insert_image(pymupdf.Rect(72, 110, 472, 350), stream=_png(400, 240))
+    page.insert_text((300, 200), "95", fontname="cjk", fontsize=9)  # 叠在位图上的数值标签
+    page.insert_text((72, 368), "资料来源：IT 桔子", fontname="cjk", fontsize=9)
+    page.insert_text((72, 420), "正文段落，与图表无关。", fontname="cjk", fontsize=10.5)
+    doc.save(path)
+    return path
+
+
+def test_page_images_capture_title_and_source(tmp_path):
+    doc = pymupdf.open(_chart_page_pdf(tmp_path / "c.pdf"))
+    results = page_images(doc[0], set(), {})
+    assert len(results) == 1
+    block, title = results[0]
+    assert title == "图 3 医疗行业并购数量（件）"
+    assert block.caption == "图 3 医疗行业并购数量（件） 资料来源：IT 桔子"
+    # 截图是页面区域渲染（含叠加文字和标题），不是原始位图
+    shot = pymupdf.Pixmap(block.image.data)
+    assert shot.height > 240 * 200 / 72 * 0.9
+    assert (block.image.width, block.image.height) == (400, 240)
+
+
+def test_fast_parse_puts_image_after_its_title(tmp_path):
+    parsed = parse_file(_chart_page_pdf(tmp_path / "c.pdf"), "pdf", pdf_mode="fast")
+    kinds = [b.kind for b in parsed.blocks]
+    idx = kinds.index("image")
+    assert "图 3" in parsed.blocks[idx - 1].text
+
+
+def test_chunks_bind_table_and_image_with_title_and_notes():
+    blocks = [
+        Block("heading", "第五节", 1, level=1),
+        Block("text", "正文" * 50 + "。", 1),
+        Block("text", "合同资产 单位：元", 1),
+        Block("table", "|项目|期末|\n|---|---|\n|原材料|145,301,523.29|", 1),
+        Block("text", "注：期末余额不含减值准备。", 1),
+        Block("image", "[图片] 柱状图……", 1, caption="图 3 不良贷款率 资料来源：公司公告"),
+        Block("text", "后续正文。", 1),
+    ]
+    parents = build_chunks(blocks, parent_chars=2000, child_chars=400, overlap=0)
+    children = parents[0].children
+    assert [c.source_type for c in children] == ["text", "table", "image", "text"]
+    table = children[1].content
+    assert table.startswith("合同资产 单位：元\n|项目|期末|")
+    assert table.endswith("注：期末余额不含减值准备。")
+    assert children[2].content.startswith("图 3 不良贷款率 资料来源：公司公告\n[图片]")
+    assert "合同资产" not in children[0].content and "注：" not in children[3].content
+
+
+def test_split_table_pieces_all_carry_title():
+    rows = "\n".join(f"|r{i}|{i}|" for i in range(60))
+    blocks = [Block("table", f"|项目|值|\n|---|---|\n{rows}", 1, caption="表 5 合同资产")]
+    children = build_chunks(blocks, parent_chars=5000, child_chars=100, overlap=0)[0].children
+    assert len(children) > 1
+    assert all(c.content.startswith("表 5 合同资产\n|项目|值|") for c in children)
+
+
+def test_document_title_in_embedding_text():
+    title = document_title("2021-03-23__苏州科达科技股份有限公司__603660__苏州科达__2020年__年度报告.pdf")
+    assert title == "2021-03-23 苏州科达科技股份有限公司 603660 苏州科达 2020年 年度报告"
+    assert embedding_text("第十节 > 外币", "内容", title).startswith(f"{title} > 第十节 > 外币\n")
+    assert embedding_text("", "内容") == "内容"

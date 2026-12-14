@@ -1,0 +1,239 @@
+"""把 MinerU 的解析结果（structured_content.json + images/）转换成项目统一的 Block 列表。
+
+为什么用 structured_content 而不是 markdown.md：它保留了块类型（标题层级、表格、图表、页眉页脚）、
+表格和图表各自的标题（captions）与注释（footnotes），以及跨页表格的续表标记（continues_prev），
+切块时才能做到"表格 / 图表和它的标题、单位、资料来源在同一块"。
+
+- 标题：doc_title / paragraph_title → heading（带层级）
+- 表格：MinerU 输出 GFM 或 HTML（有合并单元格时），HTML 统一转 Markdown，合并单元格把值复制到每个格子；
+  续表（continues_prev）接到上一张表后面，去掉重复表头
+- 图片 / 图表：用 MinerU 裁好的图（images/ 里），标题 + 注释作为 caption，交给 VLM 转写；
+  若 MinerU 已经识别出图表数据（standard 档以上），作为正文一并保留
+- 页眉、页脚、页码、边栏文字丢弃
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+from html.parser import HTMLParser
+
+from app.ingest.parsers import Block, ImageRef
+
+_SKIP = {"header", "footer", "page_number", "aside_text", "page_footnote"}
+_HEADINGS = {"doc_title", "paragraph_title", "title"}
+_VISUAL = {"image", "chart"}
+
+
+class _TableHTML(HTMLParser):
+    """极简 HTML 表格解析：收集行 / 单元格及 rowspan、colspan。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: list[list[tuple[str, int, int]]] = []
+        self._cell: list[str] | None = None
+        self._span = (1, 1)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self.rows.append([])
+        elif tag in ("td", "th"):
+            a = dict(attrs)
+
+            def num(key: str) -> int:
+                try:
+                    return max(1, int(a.get(key) or 1))
+                except ValueError:
+                    return 1
+
+            self._cell, self._span = [], (num("rowspan"), num("colspan"))
+        elif tag == "br" and self._cell is not None:
+            self._cell.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cell is not None:
+            if not self.rows:
+                self.rows.append([])
+            text = " ".join("".join(self._cell).split())
+            self.rows[-1].append((text, *self._span))
+            self._cell = None
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+
+def html_table_to_markdown(html: str) -> str:
+    """HTML 表格 → Markdown；合并单元格把值复制到它覆盖的每个格子，保证每一行都能独立读懂。"""
+    parser = _TableHTML()
+    parser.feed(html)
+    grid: dict[tuple[int, int], str] = {}
+    for r, row in enumerate(parser.rows):
+        c = 0
+        for text, rowspan, colspan in row:
+            while (r, c) in grid:
+                c += 1
+            for dr in range(rowspan):
+                for dc in range(colspan):
+                    grid[(r + dr, c + dc)] = text
+            c += colspan
+    if not grid:
+        return ""
+    n_rows = max(r for r, _ in grid) + 1
+    n_cols = max(c for _, c in grid) + 1
+    lines = []
+    for r in range(n_rows):
+        cells = [grid.get((r, c), "").replace("|", "/") for c in range(n_cols)]
+        lines.append("| " + " | ".join(cells) + " |")
+        if r == 0:
+            lines.append("|" + "---|" * n_cols)
+    return "\n".join(lines)
+
+
+def _table_markdown(content: str) -> str:
+    content = (content or "").strip()
+    if "<table" in content.lower():
+        return html_table_to_markdown(content)
+    return content
+
+
+def _annotations(block: dict, key: str) -> str:
+    return " ".join(
+        " ".join(str(a.get("content", "")).split()) for a in block.get(key) or [] if a.get("content")
+    )
+
+
+def _append_continued(prev: Block, table: str) -> None:
+    """续表接到上一张表后面：续表第一行和上一张表的表头相同就去掉（含分隔行）。"""
+    prev_lines, lines = prev.text.splitlines(), table.splitlines()
+    if len(lines) >= 2 and prev_lines and lines[0] == prev_lines[0]:
+        lines = lines[2:]
+    elif len(lines) >= 2 and set(lines[1].replace("|", "")) <= set("-: "):
+        lines = [lines[0], *lines[2:]]  # 续表的"表头"其实是数据行，只去掉分隔行
+    prev.text = "\n".join([*prev_lines, *lines])
+
+
+def _image_size(data: bytes) -> tuple[int, int]:
+    try:
+        import pymupdf
+
+        pix = pymupdf.Pixmap(data)
+        return pix.width, pix.height
+    except Exception:  # noqa: BLE001 - 读不出尺寸就不参与"小图"过滤
+        return 0, 0
+
+
+def zip_to_blocks(data: bytes, stats: dict | None = None) -> tuple[list[Block], int]:
+    """解析 MinerU 结果 zip，返回 (blocks, 页数)。"""
+    stats = stats if stats is not None else {}
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        content = json.loads(z.read("structured_content.json"))
+        names = set(z.namelist())
+
+        def read_image(source: str | None) -> bytes | None:
+            if not source:
+                return None
+            name = source.lstrip("./")
+            if name not in names:
+                name = next((n for n in names if n.endswith("/" + name.rsplit("/", 1)[-1])), "")
+            return z.read(name) if name else None
+
+        blocks: list[Block] = []
+        pages = content.get("pages") or []
+        last_table: Block | None = None
+        for page in pages:
+            page_no = int(page.get("page_idx", 0)) + 1
+            for b in page.get("blocks") or []:
+                kind = b.get("type", "")
+                text = (b.get("content") or "").strip() if isinstance(b.get("content"), str) else ""
+                if kind in _SKIP:
+                    continue
+                if kind in _HEADINGS:
+                    if text:
+                        blocks.append(
+                            Block(
+                                "heading", text.lstrip("# ").strip(), page_no, level=int(b.get("level") or 2)
+                            )
+                        )
+                    continue
+                if kind == "table":
+                    table = _table_markdown(text)
+                    caption = " ".join(
+                        x for x in (_annotations(b, "captions"), _annotations(b, "footnotes")) if x
+                    )
+                    if b.get("continues_prev") and last_table is not None and table:
+                        _append_continued(last_table, table)
+                        stats["tables_continued"] = stats.get("tables_continued", 0) + 1
+                        continue
+                    if table:
+                        last_table = Block("table", table, page_no, caption=caption)
+                        blocks.append(last_table)
+                        stats["tables"] = stats.get("tables", 0) + 1
+                    elif image := read_image(b.get("image_source")):  # 表格结构没识别出来：当图片交给 VLM
+                        w, h = _image_size(image)
+                        blocks.append(
+                            Block("image", "", page_no, image=_ref(image, w, h, b), caption=caption)
+                        )
+                    continue
+                if kind in _VISUAL:
+                    caption = " ".join(
+                        x for x in (_annotations(b, "captions"), _annotations(b, "footnotes")) if x
+                    )
+                    image = read_image(b.get("image_source"))
+                    if image:
+                        w, h = _image_size(image)
+                        blocks.append(
+                            Block("image", "", page_no, image=_ref(image, w, h, b), caption=caption)
+                        )
+                        stats["images"] = stats.get("images", 0) + 1
+                    if text and not text.startswith("!["):  # MinerU 识别出的图表数据
+                        body = _table_markdown(text)
+                        blocks.append(
+                            Block("table" if body.startswith("|") else "text", body, page_no, caption=caption)
+                        )
+                    continue
+                if text:
+                    blocks.append(Block("text", text, page_no))
+    return blocks, len(pages)
+
+
+def parse_pdf_with_mineru(path, progress=None, stats: dict | None = None) -> tuple[list[Block], int]:
+    """调用本机 mineru-api 解析整份 PDF。进度按"已用时间 / 预计时间"估算，同时让取消操作能及时生效。"""
+    import time
+
+    import pymupdf
+
+    from app.core.config import get_settings
+    from app.ingest.mineru_client import parse_to_zip
+
+    s = get_settings()
+    with pymupdf.open(path) as doc:
+        expected = max(doc.page_count, 1) * s.mineru_sec_per_page
+    t0 = time.perf_counter()
+
+    def on_status(_status: str) -> None:
+        if progress:
+            progress(min(0.95, (time.perf_counter() - t0) / expected))
+
+    data = parse_to_zip(
+        path,
+        s.mineru_api_url,
+        tier=s.mineru_tier,
+        api_key=s.mineru_api_key or None,
+        timeout=s.mineru_timeout,
+        on_status=on_status,
+    )
+    if stats is not None:
+        stats["mineru_sec"] = round(time.perf_counter() - t0, 2)
+    return zip_to_blocks(data, stats)
+
+
+def _ref(data: bytes, w: int, h: int, block: dict) -> ImageRef:
+    bbox = block.get("bbox") or [0, 0, 1, 1]
+    try:
+        ratio = max(0.0, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+    except (TypeError, IndexError):
+        ratio = 1.0
+    mime = "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
+    return ImageRef(data, mime, w, h, round(min(ratio, 1.0), 4))

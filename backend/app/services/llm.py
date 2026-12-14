@@ -72,21 +72,29 @@ async def arerank(query: str, documents: list[str], top_n: int) -> list[tuple[in
     return sorted(((r["index"], float(r["relevance_score"])) for r in results), key=lambda x: -x[1])
 
 
-CAPTION_PROMPT = (
-    "你是金融文档的图片解析助手。请用中文描述这张图片中对回答问题有用的信息：\n"
-    "- 图表：说明图表类型、标题、坐标轴含义，并尽量列出关键数值和趋势；\n"
-    "- 表格：转写为 Markdown 表格；\n"
-    "- 截图或照片：概括其内容。\n"
-    "如果图片只是 logo、图标、装饰或没有可用信息，只回复：无信息"
-)
+CAPTION_PROMPT = """你是金融文档的图片转写员。任务是把图片里能看到的信息如实转写成文字，供检索和问答使用。
+要求：
+1. 只写图片上看得到的内容：不推测、不估算、不补充图外知识；看不清的数字写"?"。
+2. 图表（柱状 / 折线 / 饼图等）：
+   - 第一行写：图表标题、图表类型、单位、时间范围；
+   - 写出坐标轴含义和图例中的全部系列名称；
+   - 逐个系列、逐个类别（年份 / 季度 / 分类）列出图上标注的数值，用 Markdown 表格，行是类别、列是系列；
+     图上没标数值的，只写能从刻度直接读出的大致值并加"约"，读不出就写"?"；
+   - 最后用一两句话写图上明显的趋势或最高 / 最低点。
+3. 表格：完整转写为 Markdown 表格，保留表头、合并单元格的含义（在每个单元格重复写出）和单位，不省略行。
+4. 流程图、组织架构图：按层级列出节点和连接关系。
+5. 截图、照片：概括内容并转写其中的文字。
+如果图片只是 logo、图标、装饰或没有可用信息，只回复：无信息"""
 NO_INFO = "无信息"
-CAPTION_VERSION = 2  # 改提示词或调用参数时加一，让旧的图片描述缓存失效
+CAPTION_VERSION = 3  # 改提示词或调用参数时加一，让旧的图片描述缓存失效（v3：转写式提示词 + 区域截图）
 
 
 def caption_image(image: bytes, mime: str = "image/png", context: str | None = None) -> str:
     """调用 VLM 生成图片描述；判定为装饰图时返回空字符串。"""
     data_url = f"data:{mime};base64,{base64.b64encode(image).decode()}"
-    prompt = CAPTION_PROMPT + (f"\n\n图片所在章节：{context}" if context else "")
+    prompt = CAPTION_PROMPT + (
+        f"\n\n图片所在位置和标题（仅供理解，不要当作图上内容转写）：{context}" if context else ""
+    )
     resp = sync_client().chat.completions.create(
         model=get_settings().vlm_model,
         messages=[
@@ -98,7 +106,7 @@ def caption_image(image: bytes, mime: str = "image/png", context: str | None = N
                 ],
             }
         ],
-        max_tokens=1500,
+        max_tokens=2500,
         temperature=0.1,
         extra_body=get_settings().vlm_extra_body or None,
     )

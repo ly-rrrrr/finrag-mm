@@ -127,6 +127,7 @@ def _ingest_totals(docs: list[dict]) -> dict:
         "vlm_calls": total("vlm_calls"),
         "vector_charts": total("vector_charts"),
         "child_chunks": total("child_chunks"),
+        "mineru_failed": sum(1 for d in docs if d.get("mineru_error")),
         "parse_sec": total("parse_sec"),
         "caption_sec": total("caption_sec"),
         "embed_sec": total("embed_sec"),
@@ -473,7 +474,7 @@ def main() -> None:
 
     p = sub.add_parser("ingest", help="把评测文档上传到指定知识库并等待入库完成")
     p.add_argument("--kb", required=True)
-    p.add_argument("--parser", choices=["auto", "fast", "docling"], default="auto")
+    p.add_argument("--parser", choices=["auto", "fast", "docling", "mineru"], default="auto")
     p.add_argument("--no-vlm", action="store_true")
     p.set_defaults(func=cmd_ingest)
 

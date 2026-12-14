@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.ingest.chunking import embedding_text
+from app.ingest.chunking import document_title, embedding_text
 from app.models import Chunk, Document
 from app.services import llm, sparse, vector_store
 
@@ -96,7 +96,9 @@ async def retrieve(
     else:
         try:
             ranked = await llm.arerank(
-                query, [embedding_text(c.heading or "", c.content) for c, _, _ in ordered], top_n=top_n
+                query,
+                [embedding_text(c.heading or "", c.content, document_title(f)) for c, f, _ in ordered],
+                top_n=top_n,
             )
             selected = [(ordered[i], score) for i, score in ranked]
         except Exception as exc:  # noqa: BLE001 - Rerank 不可用时退化为 RRF 排序，问答不中断

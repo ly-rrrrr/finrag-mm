@@ -1,7 +1,8 @@
 """文档解析：把各种格式统一成按阅读顺序排列的 Block 列表。
 
 PDF 用 PyMuPDF4LLM：本地 CPU 运行、无需下载模型，能识别标题层级（按字号）和表格（转 Markdown）。
-嵌入图片单独抽取，带上页面面积占比，供后续过滤小图；矢量绘制的图表按区域渲染成图片，一并交给 VLM。
+图片不直接抽取 PDF 里嵌入的位图，而是按页面区域"截图"：嵌入图片和矢量图表的区域合并后，连同上方标题、
+下方资料来源一起渲染成 PNG 交给 VLM。很多报告的坐标轴数值、图例是叠在位图上的 PDF 文字，只抽位图会丢掉它们。
 """
 
 import hashlib
@@ -37,6 +38,7 @@ class Block:
     page: int | None = None  # 从 1 开始
     level: int = 0  # 标题层级
     image: ImageRef | None = None
+    caption: str = ""  # 图表 / 表格的标题、单位、资料来源等邻近说明文字（切块时和内容绑在一起）
 
 
 @dataclass
@@ -93,18 +95,23 @@ def markdown_to_blocks(md: str, page: int | None = None) -> list[Block]:
     return blocks
 
 
-def _fast_page_blocks(doc, index: int, seen_xrefs: set[int], stats: dict) -> list[Block]:
-    """PyMuPDF4LLM 解析单页：Markdown 文本 + 单独抽取的图片。"""
+_NOTE_PREFIX = re.compile(r"^\s*(资料来源|数据来源|来源|注[:：\s]|备注|单位[:：]|Source|Note)", re.I)
+_TITLE_MAX_CHARS = 80
+_RENDER_DPI = 200
+_RENDER_MAX_SIDE = 2000
+
+
+def _image_regions(page, seen_xrefs: set[int], stats: dict) -> list[tuple[object, float, int, int]]:
+    """页面上需要交给 VLM 的区域：嵌入图片 + 矢量图表，相互重叠或紧邻（≤6pt）的合并成一个区域。
+
+    返回 (区域, 面积占比, 宽, 高)。宽高取区域内原始位图的最大像素尺寸（矢量图表按渲染尺寸），
+    供"小图过滤"判断 logo / 图标。
+    """
     import pymupdf
-    import pymupdf4llm
 
-    page = doc[index]
-    md = pymupdf4llm.to_markdown(
-        doc, pages=[index], write_images=False, embed_images=False, show_progress=False, ignore_images=True
-    )
-    blocks = markdown_to_blocks(md, page=index + 1)
-
-    page_area = max(page.rect.width * page.rect.height, 1.0)
+    rect = page.rect
+    page_area = max(rect.width * rect.height, 1.0)
+    regions: list[list] = []  # [Rect, width, height]
     for info in page.get_image_info(xrefs=True):
         xref = info.get("xref") or 0
         stats["images_found"] = stats.get("images_found", 0) + 1
@@ -114,33 +121,92 @@ def _fast_page_blocks(doc, index: int, seen_xrefs: set[int], stats: dict) -> lis
             stats["images_repeated"] = stats.get("images_repeated", 0) + 1
             continue
         seen_xrefs.add(xref)
-        x0, y0, x1, y1 = info["bbox"]
-        area_ratio = max(0.0, (x1 - x0) * (y1 - y0)) / page_area
-        try:
-            extracted = doc.extract_image(xref)
-        except Exception:  # noqa: BLE001 - 个别损坏的图片对象跳过
+        box = pymupdf.Rect(info["bbox"]) & rect
+        if box.is_empty:
             continue
-        if not extracted or not extracted.get("image"):
-            continue
-        data, ext = extracted["image"], extracted.get("ext", "png")
-        if ext not in ("png", "jpeg", "jpg"):
-            # JPX / JBIG2 等格式 VLM 不认识，统一转 PNG
-            pix = pymupdf.Pixmap(doc, xref)
-            if pix.n - pix.alpha >= 4:
-                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
-            data, ext = pix.tobytes("png"), "png"
-        image = ImageRef(
-            data=data,
-            mime="image/jpeg" if ext in ("jpeg", "jpg") else "image/png",
-            width=int(info.get("width", 0)),
-            height=int(info.get("height", 0)),
-            area_ratio=round(area_ratio, 4),
-        )
-        blocks.append(Block("image", "", index + 1, image=image))
+        regions.append([box, int(info.get("width", 0)), int(info.get("height", 0))])
     if get_settings().vector_charts_enabled:
-        for image in vector_chart_images(page):
+        for box in vector_chart_rects(page):
             stats["vector_charts"] = stats.get("vector_charts", 0) + 1
-            blocks.append(Block("image", "", index + 1, image=image))
+            regions.append([box, int(box.width * 2), int(box.height * 2)])
+
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(regions)):
+            for j in range(i + 1, len(regions)):
+                a, b = regions[i][0], regions[j][0]
+                if pymupdf.Rect(a.x0 - 6, a.y0 - 6, a.x1 + 6, a.y1 + 6).intersects(b):
+                    regions[i] = [a | b, max(regions[i][1], regions[j][1]), max(regions[i][2], regions[j][2])]
+                    del regions[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    return [(box, (box.width * box.height) / page_area, w, h) for box, w, h in regions]
+
+
+def _nearby_text(page, region) -> tuple[str, str, object]:
+    """区域上方最近的一行短文字当标题，下方以"资料来源 / 注 / 单位"开头的文字当注释；返回 (标题, 注释, 截图范围)。"""
+    title, note, clip = "", "", region
+    best_gap = 46.0
+    for x0, y0, x1, y1, text, *_ in page.get_text("blocks"):
+        text = " ".join(text.split())
+        if not text or min(x1, region.x1) - max(x0, region.x0) <= 0:  # 水平方向不重叠
+            continue
+        if y1 <= region.y0 + 2 and region.y0 - y1 < best_gap and len(text) <= _TITLE_MAX_CHARS:
+            best_gap, title, title_box = region.y0 - y1, text, (x0, y0, x1, y1)
+        elif y0 >= region.y1 - 2 and y0 - region.y1 < 30 and _NOTE_PREFIX.match(text) and len(text) <= 200:
+            note = f"{note} {text}".strip()
+            clip = clip | (x0, y0, x1, y1)
+    if title:
+        clip = clip | title_box
+    return title, note, clip
+
+
+def _render_region(page, clip) -> bytes:
+    import pymupdf
+
+    clip = pymupdf.Rect(clip.x0 - 6, clip.y0 - 6, clip.x1 + 6, clip.y1 + 6) & page.rect
+    dpi = min(_RENDER_DPI, int(_RENDER_MAX_SIDE * 72 / max(clip.width, clip.height, 1)))
+    return page.get_pixmap(clip=clip, dpi=max(dpi, 72)).tobytes("png")
+
+
+def _insert_after_anchor(blocks: list[Block], new: Block, anchor: str) -> None:
+    """按标题文字把图片块插回阅读顺序（标题所在段落之后）；找不到就放在页末。"""
+    key = anchor[:12]
+    if key:
+        for i in range(len(blocks) - 1, -1, -1):
+            if key in blocks[i].text:
+                blocks.insert(i + 1, new)
+                return
+    blocks.append(new)
+
+
+def page_images(page, seen_xrefs: set[int], stats: dict) -> list[tuple[Block, str]]:
+    """把页面上的图片 / 图表区域截图成图片块，带上标题和资料来源；返回 (图片块, 标题)。"""
+    out = []
+    for region, ratio, w, h in _image_regions(page, seen_xrefs, stats):
+        title, note, clip = _nearby_text(page, region)
+        if ratio > 0.85:  # 整页背景图：截整页没有意义，按原区域渲染（多为扫描件或封面）
+            clip = region
+        image = ImageRef(_render_region(page, clip), "image/png", w, h, round(ratio, 4))
+        caption = " ".join(x for x in (title, note) if x)
+        out.append((Block("image", "", page.number + 1, image=image, caption=caption), title))
+    return out
+
+
+def _fast_page_blocks(doc, index: int, seen_xrefs: set[int], stats: dict) -> list[Block]:
+    """PyMuPDF4LLM 解析单页：Markdown 文本 + 按区域截图的图片 / 图表。"""
+    import pymupdf4llm
+
+    page = doc[index]
+    md = pymupdf4llm.to_markdown(
+        doc, pages=[index], write_images=False, embed_images=False, show_progress=False, ignore_images=True
+    )
+    blocks = markdown_to_blocks(md, page=index + 1)
+    for image_block, title in page_images(page, seen_xrefs, stats):
+        _insert_after_anchor(blocks, image_block, title)
     return blocks
 
 
@@ -148,11 +214,11 @@ def _is_saturated(color) -> bool:
     return bool(color) and max(color) - min(color) > 0.15
 
 
-def vector_chart_images(page, max_charts: int = 3) -> list[ImageRef]:
-    """找出页面上用矢量路径画的图表（研报里的柱状图、折线图、饼图大多不是嵌入图片），渲染成 PNG 交给 VLM。
+def vector_chart_rects(page, max_charts: int = 3) -> list:
+    """找出页面上用矢量路径画的图表（研报里的柱状图、折线图、饼图大多不是嵌入图片）。
 
     PyMuPDF 的 cluster_drawings 把相邻的路径聚成区域；区域面积 ≥ 4% 且含彩色填充 / 曲线 / 斜线才算图表，
-    只有横竖细线的区域（表格框线、分隔线）不算。裁剪时四周外扩，把坐标轴标签和图例一起带上。
+    只有横竖细线的区域（表格框线、分隔线）不算。返回的区域四周外扩，把坐标轴标签和图例一起带上。
     """
     import pymupdf
 
@@ -179,21 +245,29 @@ def vector_chart_images(page, max_charts: int = 3) -> list[ImageRef]:
         colored = sum(1 for d in inside if _is_saturated(d.get("fill")))
         if colored >= 3 or curves >= 10 or diagonal >= 10:
             found.append((ratio, cluster))
-    images = []
-    for ratio, cluster in sorted(found, key=lambda x: -x[0])[:max_charts]:
+    rects = []
+    for _, cluster in sorted(found, key=lambda x: -x[0])[:max_charts]:
         pad_x, pad_y = cluster.width * 0.08 + 6, cluster.height * 0.12 + 6
-        clip = (
+        rects.append(
             pymupdf.Rect(cluster.x0 - pad_x, cluster.y0 - pad_y, cluster.x1 + pad_x, cluster.y1 + pad_y)
             & rect
         )
-        pix = page.get_pixmap(clip=clip, dpi=144)
+    return rects
+
+
+def vector_chart_images(page, max_charts: int = 3) -> list[ImageRef]:
+    """矢量图表区域渲染成 PNG（测试和审计脚本用；入库走 page_images，会和嵌入图片合并并带上标题）。"""
+    page_area = max(page.rect.width * page.rect.height, 1.0)
+    images = []
+    for box in vector_chart_rects(page, max_charts):
+        data = _render_region(page, box)
         images.append(
             ImageRef(
-                data=pix.tobytes("png"),
-                mime="image/png",
-                width=pix.width,
-                height=pix.height,
-                area_ratio=round(ratio, 4),
+                data,
+                "image/png",
+                int(box.width * 2),
+                int(box.height * 2),
+                round(box.width * box.height / page_area, 4),
             )
         )
     return images
@@ -209,6 +283,21 @@ def parse_pdf(path: Path, progress: ProgressFn | None = None, mode: str | None =
 
     settings = get_settings()
     mode = mode or settings.pdf_parser
+    if mode == "mineru":
+        from app.ingest.mineru_parser import parse_pdf_with_mineru
+
+        stats: dict = {"parser": "mineru"}
+        try:
+            blocks, page_count = parse_pdf_with_mineru(path, progress, stats)
+            return ParsedDocument(blocks, page_count, stats)
+        except Exception as exc:  # noqa: BLE001 - MinerU 没启动或解析失败：整份文档退回快速解析
+            if type(exc).__name__ == "JobCancelled":  # 用户取消，不退回
+                raise
+            logger.warning(f"MinerU 解析失败，改用 PyMuPDF4LLM: {exc}")
+            mode = "fast"
+            fallback_error = str(exc)[:300]
+    else:
+        fallback_error = ""
     doc = pymupdf.open(path)
     page_count = doc.page_count
     stats: dict = {"images_found": 0, "images_repeated": 0}
@@ -261,6 +350,8 @@ def parse_pdf(path: Path, progress: ProgressFn | None = None, mode: str | None =
         stats["docling_sec"] = round(time.perf_counter() - t0, 2)
 
     doc.close()
+    if fallback_error:
+        stats["mineru_error"] = fallback_error
     blocks = [b for p in range(1, page_count + 1) for b in by_page.get(p, [])]
     return ParsedDocument(blocks, page_count, stats)
 

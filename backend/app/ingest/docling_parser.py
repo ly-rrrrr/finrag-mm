@@ -81,7 +81,7 @@ def docling_to_blocks(dl_doc, page_map: dict[int, int]) -> dict[int, list[Block]
         elif isinstance(item, TableItem):
             md = item.export_to_markdown(dl_doc).strip()
             if md:
-                blocks.append(Block("table", md, page))
+                blocks.append(Block("table", md, page, caption=_caption(item, dl_doc)))
         elif isinstance(item, PictureItem):
             image = item.get_image(dl_doc)
             if image is None:
@@ -94,12 +94,29 @@ def docling_to_blocks(dl_doc, page_map: dict[int, int]) -> dict[int, list[Block]
             # Docling 渲染图按 images_scale=2 放大，尺寸折回原始比例再参与"小图"判断
             w, h = image.size
             blocks.append(
-                Block("image", "", page, image=ImageRef(buf.getvalue(), "image/png", w // 2, h // 2, ratio))
+                Block(
+                    "image",
+                    "",
+                    page,
+                    image=ImageRef(buf.getvalue(), "image/png", w // 2, h // 2, ratio),
+                    caption=_caption(item, dl_doc),
+                )
             )
         elif isinstance(item, TextItem) and item.text.strip():
             prefix = "- " if isinstance(item, ListItem) else ""
             blocks.append(Block("text", prefix + item.text.strip(), page))
     return out
+
+
+def _caption(item, dl_doc) -> str:
+    """Docling 识别出的图表 / 表格标题（如"表 3 合同资产"），切块时和内容绑在一起。"""
+    texts = []
+    for ref in getattr(item, "captions", None) or []:
+        try:
+            texts.append(getattr(ref.resolve(dl_doc), "text", "") or "")
+        except Exception:  # noqa: BLE001 - 引用解析失败就不带标题
+            continue
+    return " ".join(" ".join(texts).split())
 
 
 def convert_pages(src_doc, pages: list[int], ocr: bool) -> dict[int, list[Block]]:

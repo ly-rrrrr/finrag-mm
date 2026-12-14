@@ -66,8 +66,17 @@ class Settings(BaseSettings):
 
     # —— 入库 ——
     # PDF 解析：auto = 按页路由（简单页 PyMuPDF4LLM，表格 / 扫描 / 多栏页 Docling）；fast = 全部 PyMuPDF4LLM；
-    # docling = 全部 Docling。Docling 未安装或模型目录不可用时自动退回 fast
+    # docling = 全部 Docling；mineru = 整份交给本机 mineru-api（不可用时退回 fast）。
+    # Docling 未安装或模型目录不可用时自动退回 fast
     pdf_parser: str = "auto"
+    # MinerU 本地服务（data/mineru-venv 里的 mineru-api，start.bat 负责启动）。容器内通过 host.docker.internal 访问
+    mineru_api_url: str = "http://host.docker.internal:8000"
+    mineru_tier: str = (
+        "basic"  # basic = 版面 + OCR + 表格小模型（CPU 可用）；standard 额外加载 1.2B VLM，CPU 上很慢
+    )
+    mineru_api_key: str | None = None
+    mineru_timeout: int = 3600
+    mineru_sec_per_page: float = 3.0  # 只用来估算进度条
     docling_artifacts_path: str | None = None
     docling_batch_pages: int = 8
     # 哪些表格页交给 Docling：complex = 只有合并单元格多的复杂表格；all = 所有带框线的表格页（第一版策略）
