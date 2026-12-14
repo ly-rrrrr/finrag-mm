@@ -366,6 +366,26 @@ def render_report(result: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+GROUPS = {
+    "表格题（中文）": lambda r: r["category"].startswith("Table"),
+    "图表题（中文）": lambda r: r["category"].startswith("Chart"),
+    "英文 10-K": lambda r: r["lang"] == "en",
+}
+
+
+def render_group_table(results: list[dict]) -> list[str]:
+    """按题型拆开：解析路由主要影响表格题，矢量图表主要影响图表题。"""
+    head = "| 配置 | " + " | ".join(f"{g} Hit@8 | {g} 准确率" for g in GROUPS) + " |"
+    lines = ["## 按题型", "", head, "|" + "---|" * (2 * len(GROUPS) + 1)]
+    for r in results:
+        cells = []
+        for pick in GROUPS.values():
+            s = summarize([row for row in r["rows"] if pick(row)])
+            cells += [_fmt(s.get("hit@8")), _fmt(s.get("accuracy"))]
+        lines.append(f"| {r['tag']} | " + " | ".join(cells) + " |")
+    return lines
+
+
 def cmd_compare(args) -> None:
     results = [
         json.loads(p.read_text(encoding="utf-8"))
@@ -378,7 +398,7 @@ def cmd_compare(args) -> None:
     for r in results:
         latest[r["tag"]] = r  # 同一配置只保留最近一次
     table = render_summary_table(list(latest.values()))
-    lines = ["# 评测对比", "", table, ""]
+    lines = ["# 评测对比", "", table, "", *render_group_table(list(latest.values())), ""]
     ingests = sorted(RESULTS.glob("ingest_*.json"))
     if ingests:
         lines += [
