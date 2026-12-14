@@ -4,6 +4,7 @@
 """
 
 import hashlib
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -13,9 +14,9 @@ from sqlalchemy import delete, select
 from app.core.config import get_settings
 from app.ingest.chunking import build_chunks, document_title, embedding_text
 from app.ingest.parsers import Block, ParsedDocument, parse_file
-from app.models import Chunk, ChunkContextCache, ImageCaption
+from app.models import Chunk, ChunkContextCache, Document, ImageCaption
 from app.services import llm, sparse, storage, vector_store
-from app.worker.pipeline import IngestContext, Stage, validate_file
+from app.worker.pipeline import IngestContext, Stage, StaleVersion, validate_file
 
 
 def kb_option(ctx: IngestContext, key: str, default):
@@ -28,11 +29,11 @@ def parse_stage(ctx: IngestContext) -> None:
     doc = ctx.document
     mode = kb_option(ctx, "pdf_parser", get_settings().pdf_parser)
     parsed = parse_file(
-        Path(doc.storage_path), doc.file_type, progress=lambda f: ctx.report(f, "解析文档"), pdf_mode=mode
+        ctx.source_path, doc.file_type, progress=lambda f: ctx.report(f, "解析文档"), pdf_mode=mode
     )
     ctx.stats["pdf_parser"] = mode if doc.file_type == "pdf" else None
     ctx.data["parsed"] = parsed
-    doc.page_count = parsed.page_count
+    ctx.data["page_count"] = parsed.page_count  # 版本切换时才写到文档上
     # 解析器自己的统计先放，通用统计后放：同名键以通用统计为准（不能用 **展开，重名会直接报错）
     ctx.stats.update(parsed.stats)
     ctx.stats.update(
@@ -171,14 +172,16 @@ def chunk_stage(ctx: IngestContext) -> None:
     parents = build_chunks(
         parsed.blocks, settings.parent_chunk_chars, settings.child_chunk_chars, settings.child_chunk_overlap
     )
-    session, doc = ctx.session, ctx.document
-    session.execute(delete(Chunk).where(Chunk.document_id == doc.id))
+    session, doc, version = ctx.session, ctx.document, ctx.job.version
+    # 只清理本版本的残留（例如上次同版本任务中断），线上版本的切片保持不动，构建期间照常可检索
+    session.execute(delete(Chunk).where(Chunk.document_id == doc.id, Chunk.version == version))
 
     children: list[tuple[Chunk, str]] = []
     family: list[tuple[Chunk, list[Chunk]]] = []
     for p in parents:
         parent = Chunk(
             document_id=doc.id,
+            version=version,
             level="parent",
             heading=p.heading or None,
             content=p.content,
@@ -192,6 +195,7 @@ def chunk_stage(ctx: IngestContext) -> None:
         for c in p.children:
             child = Chunk(
                 document_id=doc.id,
+                version=version,
                 parent_id=parent.id,
                 level="child",
                 source_type=c.source_type,
@@ -282,29 +286,95 @@ def context_stage(ctx: IngestContext) -> None:
     )
 
 
+def content_hash(text: str) -> str:
+    """子块检索文本的指纹：文本或 embedding 模型 / 维度任何一个变了，向量都必须重算。"""
+    settings = get_settings()
+    return hashlib.sha256(f"{settings.embedding_model}|{settings.embedding_dim}|{text}".encode()).hexdigest()
+
+
+def _live_vectors(ctx: IngestContext, wanted: set[str]) -> tuple[Counter, dict[str, tuple]]:
+    """线上版本子块的哈希计数，以及 wanted 里每个哈希对应的已有向量（从向量库按点 id 取回）。"""
+    doc = ctx.document
+    if not doc.version:
+        return Counter(), {}
+    rows = ctx.session.execute(
+        select(Chunk.id, Chunk.content_hash).where(
+            Chunk.document_id == doc.id, Chunk.version == doc.version, Chunk.level == "child"
+        )
+    ).all()
+    old = Counter(h for _, h in rows if h)
+    ids: dict[int, str] = {}
+    for chunk_id, h in rows:
+        if h in wanted and h not in ids.values():
+            ids[chunk_id] = h
+    try:
+        found = vector_store.fetch_vectors(doc.kb_id, list(ids))
+    except Exception as exc:  # noqa: BLE001 - 取不到旧向量只是少复用，全部重算即可
+        logger.warning(f"读取旧向量失败，全部重新向量化: {exc}")
+        found = {}
+    return old, {ids[i]: vec for i, vec in found.items()}
+
+
 def embed_stage(ctx: IngestContext) -> None:
+    """向量化（增量）：与线上版本逐个比对子块指纹，没变的直接复用旧向量，只给新增 / 改动的子块调 embedding。"""
     settings = get_settings()
     children: list[tuple[Chunk, str]] = ctx.data["children"]
     title = document_title(ctx.document.filename)
     texts = [
         embedding_text(heading, chunk.content, title, chunk.context or "") for chunk, heading in children
     ]
-    vectors: list[list[float]] = []
+    hashes = [content_hash(t) for t in texts]
+    for (chunk, _), h in zip(children, hashes, strict=True):
+        chunk.content_hash = h
+    old, reuse = _live_vectors(ctx, set(hashes))
+
+    dense: list[list[float] | None] = [None] * len(texts)
+    sparse_vecs: list[tuple | None] = [None] * len(texts)
+    for i, h in enumerate(hashes):
+        if h in reuse:
+            dense[i], sparse_vecs[i] = reuse[h]
+    todo = [i for i, v in enumerate(dense) if v is None]
     batch = settings.embedding_batch_size
-    for start in range(0, len(texts), batch):
-        vectors.extend(llm.embed(texts[start : start + batch]))
-        ctx.report(len(vectors) / len(texts), f"向量化 {len(vectors)}/{len(texts)}")
-    ctx.data["dense"] = vectors
-    ctx.data["sparse"] = [sparse.document_vector(t) for t in texts]
-    ctx.stats["embedding_calls"] = (len(texts) + batch - 1) // batch
+    for start in range(0, len(todo), batch):
+        idx = todo[start : start + batch]
+        for i, vec in zip(idx, llm.embed([texts[i] for i in idx]), strict=True):
+            dense[i] = vec
+        done = min(start + batch, len(todo))
+        ctx.report(done / len(todo), f"向量化 {done}/{len(todo)}（复用 {len(texts) - len(todo)}）")
+    for i in todo:
+        sparse_vecs[i] = sparse.document_vector(texts[i])
+
+    # 与线上版本的差异（按指纹多重集合比较）：未变 / 新增 / 删除
+    unchanged = sum((Counter(hashes) & old).values())
+    ctx.data["dense"] = dense
+    ctx.data["sparse"] = sparse_vecs
+    ctx.stats.update(
+        embedding_calls=(len(todo) + batch - 1) // batch,
+        chunks_reused=len(texts) - len(todo),
+        chunks_embedded=len(todo),
+        chunks_unchanged=unchanged,
+        chunks_added=len(texts) - unchanged,
+        chunks_removed=sum(old.values()) - unchanged,
+    )
+    if ctx.document.version:
+        st = ctx.stats
+        ctx.report(
+            1.0,
+            f"向量化完成：与第 {ctx.document.version} 版相比未变 {st['chunks_unchanged']}、"
+            f"新增 / 改动 {st['chunks_added']}、删除 {st['chunks_removed']}，"
+            f"复用向量 {st['chunks_reused']}，调用 embedding {st['chunks_embedded']} 个",
+        )
+    else:
+        ctx.report(1.0, f"向量化完成：{len(texts)} 个子块")
 
 
-def index_stage(ctx: IngestContext) -> None:
+def write_points(ctx: IngestContext) -> None:
+    """把新版本的点写进向量库（payload 带版本号）。切换之前检索会按文档的线上版本过滤掉它们。"""
     settings = get_settings()
-    doc = ctx.document
+    doc, version = ctx.document, ctx.job.version
     children: list[tuple[Chunk, str]] = ctx.data["children"]
     vector_store.ensure_collection(doc.kb_id, settings.embedding_dim)
-    vector_store.delete_document(doc.kb_id, doc.id)  # 重新入库时先清掉旧向量
+    vector_store.delete_version(doc.kb_id, doc.id, version)  # 同版本残留
     points = [
         (
             chunk.id,
@@ -312,6 +382,7 @@ def index_stage(ctx: IngestContext) -> None:
             sp,
             {
                 "document_id": doc.id,
+                "version": version,
                 "chunk_id": chunk.id,
                 "parent_id": chunk.parent_id,
                 "source_type": chunk.source_type,
@@ -322,8 +393,49 @@ def index_stage(ctx: IngestContext) -> None:
         for (chunk, _), dense, sp in zip(children, ctx.data["dense"], ctx.data["sparse"], strict=True)
     ]
     vector_store.upsert_chunks(doc.kb_id, points)
+    ctx.report(0.9, f"已写入 {len(points)} 个向量，切换版本")  # 切换之后不再检查取消
+
+
+def switch_version(ctx: IngestContext) -> None:
+    """原子切换：一个事务里把文档指向新版本、替换文件信息、删除旧版本切片；提交后再清理旧版本向量。"""
+    session, doc, version = ctx.session, ctx.document, ctx.job.version
+    children: list[tuple[Chunk, str]] = ctx.data["children"]
+    # 行锁防止两个任务同时切换（SQLite 会忽略 FOR UPDATE，测试环境下是单进程）
+    live = session.execute(
+        select(Document.version).where(Document.id == doc.id).with_for_update()
+    ).scalar_one()
+    if live >= version:
+        raise StaleVersion(f"文档已切换到第 {live} 版，本任务（第 {version} 版）作废")
+    old_file = None
+    if ctx.job.source_path and ctx.job.source_path != doc.storage_path:
+        old_file = doc.storage_path
+        doc.storage_path = ctx.job.source_path
+        doc.sha256 = ctx.job.source_sha256
+        doc.file_size = ctx.job.source_size
+    previous = live
+    doc.version = version
     doc.chunk_count = len(children)
-    ctx.report(1.0, f"已写入 {len(points)} 个向量")
+    doc.page_count = ctx.data.get("page_count", doc.page_count)
+    session.execute(delete(Chunk).where(Chunk.document_id == doc.id, Chunk.version != version))
+    session.commit()  # 从这里起检索只认新版本
+
+    ctx.stats["version"] = version
+    if previous:
+        try:
+            vector_store.delete_other_versions(doc.kb_id, doc.id, version)
+        except Exception as exc:  # noqa: BLE001 - 旧点会被检索时的版本过滤挡掉，下次更新再删
+            logger.warning(f"清理第 {previous} 版向量失败 doc={doc.id}: {exc}")
+    if old_file:
+        Path(old_file).unlink(missing_ok=True)
+    ctx.job.progress = ctx._span[1]
+    ctx.job.message = f"已切换到第 {version} 版，{len(children)} 个向量"
+    session.commit()
+
+
+def index_stage(ctx: IngestContext) -> None:
+    """写索引：先写新版本的点，再原子切换版本。"""
+    write_points(ctx)
+    switch_version(ctx)
 
 
 INGEST_STAGES: list[Stage] = [

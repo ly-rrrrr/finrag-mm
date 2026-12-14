@@ -133,10 +133,10 @@ def test_reingest_replaces_old_chunks_and_vectors(tmp_path, fake_llm, memory_qdr
         run_pipeline(s, job_id, INGEST_STAGES)
         doc_id = s.get(IngestJob, job_id).document_id
         first = s.scalar(select(func.count()).where(Chunk.document_id == doc_id))
-        job2 = IngestJob(document_id=doc_id)
+        job2 = IngestJob(document_id=doc_id, version=2)
         s.add(job2)
         s.commit()
-        run_pipeline(s, job2.id, INGEST_STAGES)
+        assert run_pipeline(s, job2.id, INGEST_STAGES) == JobStatus.succeeded
         assert s.scalar(select(func.count()).where(Chunk.document_id == doc_id)) == first
     assert (
         memory_qdrant.count(vector_store.collection_name(kb_id)).count == s.get(Document, doc_id).chunk_count

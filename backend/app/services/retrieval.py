@@ -108,9 +108,16 @@ async def retrieve(
         return [], stats
 
     ids = [int(p.id) for p in points]
-    rows = (await db.execute(select(Chunk, Document.filename).join(Document).where(Chunk.id.in_(ids)))).all()
+    # 只认文档当前上线的版本：新版本构建中、或旧版本还没清理完的点都在这里被过滤掉
+    rows = (
+        await db.execute(
+            select(Chunk, Document.filename)
+            .join(Document)
+            .where(Chunk.id.in_(ids), Chunk.version == Document.version)
+        )
+    ).all()
     by_id = {chunk.id: (chunk, filename) for chunk, filename in rows}
-    # 保持 RRF 顺序；向量库里可能残留已删除文档的点，这里顺便过滤
+    # 保持 RRF 顺序；向量库里可能残留已删除文档 / 非线上版本的点，这里顺便过滤
     ordered = [(by_id[i][0], by_id[i][1], p.score) for i, p in zip(ids, points, strict=True) if i in by_id]
     # 精排前的召回顺序（只记文件和页码），评测用它区分「召回漏了」还是「精排排掉了」
     stats["recall"] = [{"file": f, "pages": [c.page_start, c.page_end]} for c, f, _ in ordered]

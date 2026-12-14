@@ -24,6 +24,7 @@ export interface IngestJob {
   progress: number
   message: string | null
   cancel_requested: boolean
+  version: number
   stats: Record<string, unknown>
   started_at: string | null
   finished_at: string | null
@@ -38,7 +39,9 @@ export interface KbDocument {
   status: DocumentStatus
   chunk_count: number
   page_count: number | null
+  version: number
   created_at: string
+  updated_at: string | null
   latest_job: IngestJob | null
 }
 

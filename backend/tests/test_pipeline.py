@@ -67,7 +67,7 @@ def test_cancel_during_stage_stops_and_cleans_vectors(job_id, fake_vector_store)
     job, doc = _load(job_id)
     assert job.finished_at is not None
     assert doc.status == DocumentStatus.cancelled
-    assert ("delete_document", doc.kb_id, doc.id) in fake_vector_store
+    assert ("delete_version", doc.kb_id, doc.id, job.version) in fake_vector_store
 
 
 def test_failure_is_recorded(job_id, fake_vector_store):

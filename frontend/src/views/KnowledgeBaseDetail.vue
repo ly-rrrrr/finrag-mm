@@ -71,7 +71,13 @@ const STAT_LABEL: [string, string][] = [
   ['images_described', '有效图片描述'],
   ['parent_chunks', '父块'],
   ['child_chunks', '子块'],
+  ['chunks_unchanged', '与上一版相比未变的子块'],
+  ['chunks_added', '新增 / 改动的子块'],
+  ['chunks_removed', '删除的子块'],
+  ['chunks_reused', '复用旧向量'],
+  ['chunks_embedded', '重新向量化'],
   ['embedding_calls', 'Embedding 调用'],
+  ['version', '版本'],
 ]
 
 const REASON_LABEL: Record<string, string> = {
@@ -159,8 +165,12 @@ function stopPolling() {
 async function upload(options: UploadRequestOptions) {
   uploadPercent.value = 0
   try {
-    await documentApi.upload(props.id, options.file, (p) => (uploadPercent.value = p))
-    ElMessage.success(`已上传 ${options.file.name}，开始入库`)
+    const doc = await documentApi.upload(props.id, options.file, (p) => (uploadPercent.value = p))
+    ElMessage.success(
+      doc.version > 0
+        ? `「${doc.filename}」已存在，作为新版本入库（构建完成前继续使用第 ${doc.version} 版）`
+        : `已上传 ${options.file.name}，开始入库`,
+    )
     await load(true)
     startPolling()
   } catch {
@@ -180,6 +190,31 @@ async function reingest(doc: KbDocument) {
   await documentApi.reingest(doc.id)
   await load(true)
   startPolling()
+}
+
+// 上传新版本：选文件后直接提交，构建期间旧版本照常可检索
+const versionInput = ref<HTMLInputElement>()
+const versionDoc = ref<KbDocument | null>(null)
+function pickVersion(doc: KbDocument) {
+  versionDoc.value = doc
+  if (versionInput.value) {
+    versionInput.value.accept = `.${doc.file_type}`
+    versionInput.value.value = ''
+    versionInput.value.click()
+  }
+}
+async function uploadVersion(event: Event) {
+  const file = (event.target as HTMLInputElement).files?.[0]
+  const doc = versionDoc.value
+  if (!file || !doc) return
+  try {
+    await documentApi.uploadVersion(doc.id, file)
+    ElMessage.success(`已上传「${doc.filename}」的新版本，构建完成前继续使用第 ${doc.version} 版`)
+    await load(true)
+    startPolling()
+  } catch {
+    // 内容没变 / 类型不符等错误由拦截器弹出
+  }
 }
 
 async function remove(doc: KbDocument) {
@@ -228,7 +263,9 @@ onBeforeUnmount(stopPolling)
   >
     <div v-if="uploadPercent === null">
       拖拽文件到这里，或<em>点击上传</em>
-      <div class="hint">支持 PDF、Word、PPT、Excel、Markdown、TXT、图片；同一知识库内相同内容的文件会被自动拦截</div>
+      <div class="hint">
+        支持 PDF、Word、PPT、Excel、Markdown、TXT、图片；相同内容的文件会被自动拦截，同名文件作为新版本增量更新
+      </div>
     </div>
     <el-progress v-else :percentage="uploadPercent" />
   </el-upload>
@@ -247,8 +284,11 @@ onBeforeUnmount(stopPolling)
     <el-table-column label="状态" width="100">
       <template #default="{ row }">
         <el-tag v-if="row.latest_job" :type="JOB_TAG[row.latest_job.status as JobStatus].type">
-          {{ JOB_TAG[row.latest_job.status as JobStatus].text }}
+          {{ row.version && isActive(row) ? '更新中' : JOB_TAG[row.latest_job.status as JobStatus].text }}
         </el-tag>
+        <div v-if="row.version" class="version" :title="isActive(row) ? '新版本构建完成前，检索继续使用这一版' : ''">
+          第 {{ row.version }} 版
+        </div>
       </template>
     </el-table-column>
     <el-table-column label="进度" min-width="240">
@@ -287,13 +327,14 @@ onBeforeUnmount(stopPolling)
         </el-popover>
       </template>
     </el-table-column>
-    <el-table-column label="操作" width="210">
+    <el-table-column label="操作" width="260">
       <template #default="{ row }">
         <el-button v-if="isActive(row)" link type="warning" :disabled="row.latest_job.cancel_requested" @click="cancel(row)">
           取消
         </el-button>
         <template v-else>
           <el-button v-if="row.chunk_count" link type="primary" @click="showChunks(row)">切片</el-button>
+          <el-button v-if="row.version" link type="primary" @click="pickVersion(row)">新版本</el-button>
           <el-button link type="primary" @click="reingest(row)">重新入库</el-button>
           <el-button link type="danger" @click="remove(row)">删除</el-button>
         </template>
@@ -301,6 +342,7 @@ onBeforeUnmount(stopPolling)
     </el-table-column>
   </el-table>
   <ChunkViewer v-model="chunkVisible" :doc="chunkDoc" />
+  <input ref="versionInput" type="file" style="display: none" @change="uploadVersion" />
 </template>
 
 <style scoped>
@@ -312,6 +354,11 @@ onBeforeUnmount(stopPolling)
 }
 .hint {
   margin-top: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.version {
+  margin-top: 2px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
 }

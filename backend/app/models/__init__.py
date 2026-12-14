@@ -92,6 +92,9 @@ class Document(TimestampMixin, Base):
     )
     chunk_count: Mapped[int] = mapped_column(Integer, default=0)
     page_count: Mapped[int | None] = mapped_column(Integer, default=None)
+    # 当前对外检索的版本。新版本在后台构建（切片 version = 新版本号），完成后一次性切换到新版本；
+    # 构建期间检索只认这个版本号，旧版本照常可用。0 表示还没有成功入库过
+    version: Mapped[int] = mapped_column(Integer, default=0)
 
     knowledge_base: Mapped[KnowledgeBase] = relationship(back_populates="documents")
     jobs: Mapped[list["IngestJob"]] = relationship(back_populates="document", cascade="all, delete-orphan")
@@ -127,6 +130,11 @@ class IngestJob(TimestampMixin, Base):
     stats: Mapped[dict] = mapped_column(JSONType, default=dict)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    # 这次要构建的版本号；上传了新文件时记下新文件，成功后才替换文档的文件信息
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    source_path: Mapped[str | None] = mapped_column(String(512), default=None)
+    source_sha256: Mapped[str | None] = mapped_column(String(64), default=None)
+    source_size: Mapped[int | None] = mapped_column(Integer, default=None)
 
     document: Mapped[Document] = relationship(back_populates="jobs")
 
@@ -154,6 +162,9 @@ class Chunk(Base):
     # 图片切块对应的原图（按内容 sha256 存在 UPLOAD_DIR/images/ 下），问答时可以带原图回看
     image_sha256: Mapped[str | None] = mapped_column(String(64), default=None)
     context: Mapped[str | None] = mapped_column(Text, default=None)  # LLM 写的检索用上下文，原文不变
+    version: Mapped[int] = mapped_column(Integer, default=1, index=True)  # 属于文档的哪个版本
+    # 子块的检索文本哈希（含 embedding 模型）：新旧版本哈希相同的子块直接复用向量，不再调 embedding
+    content_hash: Mapped[str | None] = mapped_column(String(64), default=None)
 
 
 class ImageCaption(Base):

@@ -1,4 +1,5 @@
 from app.db.session import get_sync_sessionmaker
+from app.models import Document
 from app.services import tasks_client
 from app.worker.pipeline import run_pipeline
 
@@ -120,6 +121,7 @@ async def test_list_chunks_filters_and_parent(auth_client, enqueued):
     kb_id = await _create_kb(auth_client)
     doc = (await _upload(auth_client, kb_id)).json()
     with get_sync_sessionmaker()() as s:
+        s.get(Document, doc["id"]).version = 1  # 切片属于第 1 版（线上版本）
         parent = Chunk(
             document_id=doc["id"], level="parent", heading="第一节", content="父块全文", page_start=1
         )

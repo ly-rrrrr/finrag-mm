@@ -42,6 +42,12 @@ export const documentApi = {
       })
       .then((r) => r.data)
   },
+  /** 上传已有文档的新版本：后台构建，完成后切换；只对改动的切片重新向量化 */
+  uploadVersion: (id: number, file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return http.post<KbDocument>(`/documents/${id}/versions`, form, { timeout: 0 }).then((r) => r.data)
+  },
   /** 在新标签页打开源文件；PDF 可带页码，浏览器自带的 PDF 阅读器会跳到该页 */
   async openFile(id: number, page?: number | null) {
     // 先同步打开空白页（点击事件里打开才不会被拦截弹窗），拿到文件后再跳转

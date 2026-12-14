@@ -40,6 +40,7 @@ def ensure_collection(kb_id: int, dense_dim: int, client: QdrantClient | None = 
     for field, schema in (
         ("document_id", models.PayloadSchemaType.INTEGER),
         ("source_type", models.PayloadSchemaType.KEYWORD),
+        ("version", models.PayloadSchemaType.INTEGER),
     ):
         client.create_payload_index(name, field_name=field, field_schema=schema)
 
@@ -57,6 +58,56 @@ def delete_document(kb_id: int, document_id: int, client: QdrantClient | None = 
             )
         ),
     )
+
+
+def _doc_filter(document_id: int, version: int, *, keep: bool) -> models.Filter:
+    """keep=True：该文档除 version 以外的所有点（切换版本后清理旧版本）；keep=False：只要 version 这一版。"""
+    doc = models.FieldCondition(key="document_id", match=models.MatchValue(value=document_id))
+    ver = models.FieldCondition(key="version", match=models.MatchValue(value=version))
+    return models.Filter(must=[doc], must_not=[ver]) if keep else models.Filter(must=[doc, ver])
+
+
+def delete_other_versions(
+    kb_id: int, document_id: int, keep_version: int, client: QdrantClient | None = None
+) -> None:
+    """版本切换后删除旧版本的点（没有 version 字段的老数据也一并删除）。"""
+    client = client or get_client()
+    name = collection_name(kb_id)
+    if client.collection_exists(name):
+        client.delete(
+            collection_name=name,
+            points_selector=models.FilterSelector(filter=_doc_filter(document_id, keep_version, keep=True)),
+        )
+
+
+def delete_version(kb_id: int, document_id: int, version: int, client: QdrantClient | None = None) -> None:
+    """失败 / 取消时只删除正在构建的那一版，线上版本不受影响。"""
+    client = client or get_client()
+    name = collection_name(kb_id)
+    if client.collection_exists(name):
+        client.delete(
+            collection_name=name,
+            points_selector=models.FilterSelector(filter=_doc_filter(document_id, version, keep=False)),
+        )
+
+
+def fetch_vectors(
+    kb_id: int, ids: list[int], client: QdrantClient | None = None
+) -> dict[int, tuple[list[float], tuple[list[int], list[float]]]]:
+    """按点 id 取回已有的稠密 / 稀疏向量，增量更新时给内容没变的子块复用。"""
+    client = client or get_client()
+    name = collection_name(kb_id)
+    if not ids or not client.collection_exists(name):
+        return {}
+    out = {}
+    for start in range(0, len(ids), 256):
+        for p in client.retrieve(name, ids=ids[start : start + 256], with_vectors=True, with_payload=False):
+            vec = p.vector or {}
+            dense, sp = vec.get(DENSE), vec.get(SPARSE)
+            if dense is None or sp is None:
+                continue
+            out[int(p.id)] = (list(dense), (list(sp.indices), list(sp.values)))
+    return out
 
 
 def drop_collection(kb_id: int, client: QdrantClient | None = None) -> None:

@@ -49,6 +49,7 @@ class IngestJobOut(ORMModel):
     progress: float
     message: str | None
     cancel_requested: bool
+    version: int = 1  # 这个任务构建的版本号
     stats: dict
     started_at: datetime | None
     finished_at: datetime | None
@@ -63,7 +64,9 @@ class DocumentOut(ORMModel):
     status: DocumentStatus
     chunk_count: int
     page_count: int | None
+    version: int = 0  # 当前上线的版本，0 = 还没有成功入库过
     created_at: datetime
+    updated_at: datetime | None = None
     latest_job: IngestJobOut | None = None
 
 

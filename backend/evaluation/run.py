@@ -222,6 +222,8 @@ def _ingest_totals(docs: list[dict]) -> dict:
         "vlm_calls": total("vlm_calls"),
         "vector_charts": total("vector_charts"),
         "child_chunks": total("child_chunks"),
+        "chunks_reused": total("chunks_reused"),
+        "chunks_embedded": total("chunks_embedded"),
         "mineru_failed": sum(1 for d in docs if d.get("mineru_error")),
         "parse_sec": total("parse_sec"),
         "caption_sec": total("caption_sec"),
@@ -229,7 +231,15 @@ def _ingest_totals(docs: list[dict]) -> dict:
         "total_sec": round(
             sum(
                 total(k)
-                for k in ("validate_sec", "parse_sec", "caption_sec", "chunk_sec", "embed_sec", "index_sec")
+                for k in (
+                    "validate_sec",
+                    "parse_sec",
+                    "caption_sec",
+                    "chunk_sec",
+                    "context_sec",
+                    "embed_sec",
+                    "index_sec",
+                )
             ),
             1,
         ),

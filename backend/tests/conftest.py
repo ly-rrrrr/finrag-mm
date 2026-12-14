@@ -57,6 +57,11 @@ def fake_vector_store(monkeypatch):
         lambda kb_id, doc_id, client=None: calls.append(("delete_document", kb_id, doc_id)),
     )
     monkeypatch.setattr(
+        vector_store,
+        "delete_version",
+        lambda kb_id, doc_id, version, client=None: calls.append(("delete_version", kb_id, doc_id, version)),
+    )
+    monkeypatch.setattr(
         vector_store, "drop_collection", lambda kb_id, client=None: calls.append(("drop_collection", kb_id))
     )
     return calls
