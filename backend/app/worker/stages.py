@@ -221,6 +221,12 @@ def context_stage(ctx: IngestContext) -> None:
         ctx.report(1.0, "未启用上下文增强")
         return
 
+    if kb_option(ctx, "chunk_context_scope", settings.chunk_context_scope) != "all":
+        family = [(p, kids) for p, kids in family if any(k.source_type == "table" for k in kids)]
+        if not family:
+            ctx.report(1.0, "没有表格，跳过上下文增强")
+            return
+
     title = document_title(ctx.document.filename)
     version = f"{settings.chunk_context_model or settings.chat_model}#{llm.CONTEXT_VERSION}"
     keys = [

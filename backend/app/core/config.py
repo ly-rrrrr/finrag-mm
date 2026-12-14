@@ -97,6 +97,8 @@ class Settings(BaseSettings):
     # 上下文增强（Contextual Retrieval）：入库时让 LLM 给每个父块写 1–2 句"这段在讲什么"，
     # 拼进子块的向量化 / BM25 / 精排文本，解决表格、无主语段落脱离上下文后检索不到的问题
     chunk_context_enabled: bool = True
+    # tables：只给含表格的父块做（表格是精排最容易误判的地方，正文自带完整句子）；all：全部父块
+    chunk_context_scope: str = "tables"
     chunk_context_model: str | None = None  # 默认用 CHAT_MODEL
     chunk_context_concurrency: int = 8
     parent_chunk_chars: int = 1800

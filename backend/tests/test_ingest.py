@@ -187,6 +187,7 @@ def test_context_stage_enriches_chunks_and_caches(tmp_path, fake_llm, memory_qdr
     from app.core.config import get_settings
 
     monkeypatch.setattr(get_settings(), "chunk_context_enabled", True)
+    monkeypatch.setattr(get_settings(), "chunk_context_scope", "all")
     seen_texts: list[str] = []
     real_embed = fake_llm.embed
     monkeypatch.setattr(
@@ -221,3 +222,27 @@ def test_context_stage_enriches_chunks_and_caches(tmp_path, fake_llm, memory_qdr
         stats = s.get(IngestJob, job2).stats
     assert stats["context_cached"] == parents and stats["context_calls"] == 0
     assert fake_llm.context_calls == calls
+
+
+def test_context_stage_defaults_to_table_parents(fake_llm, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.core.config import get_settings
+    from app.worker.stages import context_stage
+
+    monkeypatch.setattr(get_settings(), "chunk_context_enabled", True)
+    text_parent, table_parent = Chunk(content="正文段落"), Chunk(content="|项目|金额|")
+    text_kid, table_kid = Chunk(source_type="text"), Chunk(source_type="table")
+    with get_sync_sessionmaker()() as s:
+        ctx = SimpleNamespace(
+            session=s,
+            stats={},
+            document=SimpleNamespace(filename="年报.pdf"),
+            job=SimpleNamespace(knowledge_base=None),
+            data={"family": [(text_parent, [text_kid]), (table_parent, [table_kid])]},
+            report=lambda *a, **k: None,
+        )
+        monkeypatch.setattr("app.worker.stages.kb_option", lambda ctx, key, default: default)
+        context_stage(ctx)
+    assert ctx.stats["context_calls"] == 1 == fake_llm.context_calls
+    assert table_kid.context and table_parent.context and not text_kid.context
