@@ -13,7 +13,7 @@
     docker compose exec backend python -m evaluation.run compare
 
 指标：
-- Hit@k：前 k 条检索结果中有标准页（文件名 + 页码都对）的题目比例；Hit@8±1 允许 1 页偏差
+- Hit@k：前 k 条检索结果中有标准页（文件名 + 页码都对）的题目比例（页码必须完全一致）
   （FinRAGBench 的页码来自截图编号，与 PDF 页码可能差 1 页）
 - MRR：第一条命中结果排名的倒数的平均
 - 补检率：精排分偏低、触发自适应补检（改写 / 拆分问题再检索）的题目比例
@@ -213,6 +213,7 @@ def cmd_run(args) -> None:
         "top_n": args.top_n,
         "candidates": args.candidates,
         "rerank_model": args.rerank_model,
+        "dedupe": False if args.no_dedupe else None,
         "agentic": args.agentic,
     }
     rows = []
@@ -327,7 +328,6 @@ COLUMNS = [
     ("hit@1", "Hit@1"),
     ("hit@3", "Hit@3"),
     ("hit@8", "Hit@8"),
-    ("hit@8±1", "Hit@8±1"),
     ("mrr", "MRR"),
     ("recall@cand", "精排前召回"),
     ("refine_rate", "补检率"),

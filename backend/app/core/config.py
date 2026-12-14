@@ -107,6 +107,7 @@ class Settings(BaseSettings):
     retrieve_candidates: int = 30  # 稠密、稀疏各取多少候选再做 RRF 融合
     rerank_top_n: int = 8
     max_context_chars: int = 12000
+    dedupe_parents: bool = True  # 精排后同一父块只留一个子块，把名额让给其他段落
     history_turns: int = 3
     # 自适应检索（LangGraph）：精排最高分低于阈值时，让大模型改写 / 拆分问题再检索，最多补检 agentic_max_rounds 轮。
     # 默认关闭：20 题评测里触发了 35%，没有一题因此多命中，却给这些题多花 5–10 秒（漏检主要因为表格 / 图表内容

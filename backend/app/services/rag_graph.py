@@ -191,6 +191,7 @@ async def retrieve_node(state: RAGState) -> dict:
             extra_queries=extra,
             candidates=opts.get("candidates"),
             rerank_model=opts.get("rerank_model"),
+            dedupe=opts.get("dedupe"),
         )
     rounds = [
         *(state.get("rounds") or []),

@@ -45,6 +45,25 @@ async def _recall(kb_id: int, query: str, mode: str, limit: int) -> list:
     return await run_in_threadpool(vector_store.hybrid_search, kb_id, dense, sparse_vec, limit, limit)
 
 
+def _diversify(selected: list, top_n: int) -> list:
+    """同一个父块只留排名最高的子块。
+
+    同一父块的多个子块回填后是同一段上下文，占着 8 个名额却只提供一份信息
+    （vidore-79 曾有 7 个名额都来自第 144 页），去重后名额留给其他页。
+    """
+    out, seen = [], set()
+    for item in selected:
+        chunk = item[0][0]
+        key = chunk.parent_id or chunk.id
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+        if len(out) >= top_n:
+            break
+    return out
+
+
 def _interleave(results: list[list], limit: int) -> list:
     """多路召回结果按名次交替合并：每路的第 1 名优先，再第 2 名……同一个点只保留一次。"""
     merged, seen = [], set()
@@ -66,6 +85,7 @@ async def retrieve(
     extra_queries: list[str] | None = None,
     candidates: int | None = None,
     rerank_model: str | None = None,
+    dedupe: bool | None = None,
 ) -> tuple[list[Hit], dict]:
     """mode: hybrid（稠密 + 稀疏 RRF）| dense | sparse；rerank=False 时直接取融合排序的前 top_n（消融实验用）。
 
@@ -97,7 +117,7 @@ async def retrieve(
 
     t1 = time.perf_counter()
     if not rerank:
-        selected = [(item, item[2]) for item in ordered[:top_n]]
+        selected = [(item, item[2]) for item in ordered]
     else:
         try:
             ranked = await llm.arerank(
@@ -106,15 +126,17 @@ async def retrieve(
                     embedding_text(c.heading or "", c.content, document_title(f), c.context or "")
                     for c, f, _ in ordered
                 ],
-                top_n=top_n,
+                top_n=len(ordered),  # 全部打分，去重后再截 top_n
                 model=rerank_model,
             )
             selected = [(ordered[i], score) for i, score in ranked]
         except Exception as exc:  # noqa: BLE001 - Rerank 不可用时退化为 RRF 排序，问答不中断
             logger.warning(f"Rerank 失败，使用 RRF 排序: {exc}")
             stats["rerank_error"] = str(exc)[:200]
-            selected = [(item, item[2]) for item in ordered[:top_n]]
+            selected = [(item, item[2]) for item in ordered]
     stats["rerank_ms"] = round((time.perf_counter() - t1) * 1000)
+    dedupe = settings.dedupe_parents if dedupe is None else dedupe
+    selected = _diversify(selected, top_n) if dedupe else selected[:top_n]
 
     parent_ids = {c.parent_id for (c, _, _), _ in selected if c.parent_id}
     parents = (

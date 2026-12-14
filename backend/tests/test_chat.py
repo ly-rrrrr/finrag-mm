@@ -295,3 +295,20 @@ async def test_answer_rereads_chart_image_with_question(auth_client, kb_with_doc
         f"/api/conversations/{conv['id']}/messages", json={"content": "柱状图里 2024 年营业收入是多少"}
     )
     assert not [r for r in fake_llm.chat_requests if isinstance(r["messages"][-1]["content"], list)]
+
+
+async def test_search_keeps_one_child_per_parent(auth_client, kb_with_doc):
+    body = (
+        await auth_client.post(
+            f"/api/knowledge-bases/{kb_with_doc}/search", json={"query": "营业收入 不良贷款率"}
+        )
+    ).json()
+    parents = [h["parent_id"] or h["chunk_id"] for h in body["hits"]]
+    assert len(parents) == len(set(parents))
+    raw = (
+        await auth_client.post(
+            f"/api/knowledge-bases/{kb_with_doc}/search",
+            json={"query": "营业收入 不良贷款率", "dedupe": False},
+        )
+    ).json()
+    assert len(raw["hits"]) >= len(body["hits"])
