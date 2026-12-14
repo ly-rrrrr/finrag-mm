@@ -76,7 +76,7 @@ class Settings(BaseSettings):
     )
     mineru_api_key: str | None = None
     mineru_timeout: int = 3600
-    mineru_sec_per_page: float = 3.0  # 只用来估算进度条
+    mineru_sec_per_page: float = 2.0  # 只用来估算进度条
     docling_artifacts_path: str | None = None
     docling_batch_pages: int = 8
     # 哪些表格页交给 Docling：complex = 只有合并单元格多的复杂表格；all = 所有带框线的表格页（第一版策略）

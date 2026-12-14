@@ -31,8 +31,8 @@ echo 正在启动 MinerU 解析服务（端口 8010）...
 set PYTHONUTF8=1
 set "MINERU_MODEL_BASE_DIR=%~dp0data\models\mineru"
 set MINERU_MODEL_SOURCE=local
-rem 推理设备：cpu 或 gpu（DirectML，可用 Intel Arc 等核显）。实测更快的那个作为默认
-if not defined MINERU_DEVICE set MINERU_DEVICE=cpu
+rem 推理设备：gpu = DirectML（Intel Arc 核显实测比 CPU 快 2.7-3.4 倍，结果完全一致）；没有可用显卡时改成 cpu
+if not defined MINERU_DEVICE set MINERU_DEVICE=gpu
 set MINERU_MODEL_ONNX_DEVICE=%MINERU_DEVICE%
 rem concurrency 2：单个解析任务只用 4-5 个核，两份文档并行更快（对应 Worker 并发 2）
 start "mineru-api" /min "%~dp0data\mineru-venv\Scripts\mineru-api.exe" --host 0.0.0.0 --port 8010 --tier basic --concurrency 2 --preload-models
