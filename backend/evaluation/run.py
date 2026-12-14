@@ -53,12 +53,29 @@ JUDGE_PROMPT = """你是 RAG 问答评测员。把【模型回答】判为四类
 5. 回答先说"资料中没有"、随后又给出了答案的，按给出的答案判。
 6. 不要被回答的语气、篇幅、引用格式或"已说明局限"影响。
 
-先在 points 里列出参考答案的要点（1–6 条，列举题每一项一条）并标注是否覆盖，再给出 grade。只输出 JSON：
+{points_rule}只输出 JSON：
 {{"points": [{{"point": "要点", "covered": true}}], "grade": "correct", "reason": "一句话理由"}}
 
 【问题】{question}
-【参考答案】{reference}
+【参考答案】{reference}{key_points}
 【模型回答】{answer}"""
+POINTS_FREE = "先在 points 里列出参考答案的要点（1–6 条，列举题每一项一条）并标注是否覆盖，再给出 grade。"
+POINTS_FIXED = (
+    "points 必须逐条对应下面的【验收要点】（人工核对过，不要增删改写），标注是否覆盖，再给出 grade。"
+)
+
+# 验收要点：每题一次性生成、人工核对后固定下来，裁判只逐条打勾。
+# 依据 RubricBench（2026）：人工核对过的逐题评分点比裁判临场自拟的要点与人工判断一致率高 20+ 个百分点
+KEYPOINT_PROMPT = """为下面这道 RAG 评测题写"验收要点"：判断一个回答是否正确时必须逐条核对的点。
+要求：
+- 1–6 条，每条是一个可以用"有 / 没有"判断的原子事实（一个数值、一个对象、一个结论）；
+- 数值题只写最终结果（带单位），不写计算过程和分项；列举题每一项一条；
+- 参考答案写明"答出其一即可"的，合并成一条并写明"其一即可"；
+- 只写参考答案里有的内容，不要补充。
+只输出 JSON：{{"key_points": ["……", "……"]}}
+
+【问题】{question}
+【参考答案】{reference}"""
 
 GRADE_SCORE = {"correct": 2, "partial": 1, "missing": 0, "incorrect": 0}
 GRADE_LABEL = {"correct": "正确", "partial": "部分正确", "incorrect": "答错", "missing": "未作答"}
@@ -221,10 +238,20 @@ def _judge_once(prompt: str, temperature: float) -> dict:
         return {"score": 0, "grade": "missing", "reason": f"裁判输出无法解析：{text[:100]}"}
 
 
-def judge(question: str, reference: str, answer: str, votes: int = JUDGE_VOTES) -> dict:
+def judge(
+    question: str, reference: str, answer: str, votes: int = JUDGE_VOTES, key_points: list[str] | None = None
+) -> dict:
     """裁判投票取中位数。单次打分在 20 题上会有 1–2 题的波动（同样"资料中没有找到"的回答一次 0 分一次 2 分），
     对 20 题来说就是 ±10% 的准确率，足以淹没真实改进；投 3 票取中位数把这部分噪声压下去。"""
-    prompt = JUDGE_PROMPT.format(question=question, reference=reference, answer=answer)
+    prompt = JUDGE_PROMPT.format(
+        question=question,
+        reference=reference,
+        answer=answer,
+        points_rule=POINTS_FIXED if key_points else POINTS_FREE,
+        key_points=("\n【验收要点】\n" + "\n".join(f"{i}. {p}" for i, p in enumerate(key_points, 1)))
+        if key_points
+        else "",
+    )
     results = [_judge_once(prompt, 0 if i == 0 else 0.7) for i in range(votes)]
     scores = sorted(r["score"] for r in results)
     median = scores[len(scores) // 2]
@@ -290,7 +317,7 @@ def cmd_run(args) -> None:
                 answer=answer,
                 answer_stats={k: v for k, v in done.get("stats", {}).items() if k != "recall"},
                 citation_hit=first_hit_rank(citations, item, tolerance=1) is not None,
-                judge=judge(item["question"], item["answer"], answer),
+                judge=judge(item["question"], item["answer"], answer, key_points=item.get("key_points")),
             )
             c.delete(f"/conversations/{conv['id']}")
         rows.append(row)
@@ -518,7 +545,51 @@ def render_group_table(results: list[dict]) -> list[str]:
 
 # 2：三票取中位数，"无法回答"一律 0 分；3：拆要点逐条核对；4：计算过程和分项不算要点；
 # 5：参照 SimpleQA / CRAG 的四分类（correct / partial / incorrect / missing），统计答错率和 CRAG 得分
-JUDGE_VERSION = 5
+# 6：有人工核对过的验收要点时，裁判按固定要点逐条打勾
+JUDGE_VERSION = 6
+
+
+def cmd_keypoints(args) -> None:
+    """为每道题生成验收要点（已有的跳过，--force 重新生成），写回 questions.json 并打印出来供人工核对。"""
+    from app.services import llm
+
+    path = args.data / "questions.json"
+    items = load_questions(args.data)
+    made = 0
+    for it in items:
+        if it.get("key_points") and not args.force:
+            continue
+        resp = llm.sync_client().chat.completions.create(
+            model=get_settings().judge_model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": KEYPOINT_PROMPT.format(question=it["question"], reference=it["answer"]),
+                }
+            ],
+            temperature=0,
+            max_tokens=600,
+        )
+        text = resp.choices[0].message.content or ""
+        m = re.search(r"\{.*\}", text, re.S)
+        try:
+            pts = (
+                [str(p).strip() for p in json.loads(m.group(0))["key_points"] if str(p).strip()] if m else []
+            )
+        except (ValueError, KeyError, TypeError):
+            pts = []
+        if pts:
+            it["key_points"] = pts[:6]
+            made += 1
+    path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(
+        f"生成 {made} 题的验收要点，已写入 {path}。请逐题核对，有问题直接改 questions.json 里的 key_points：\n"
+    )
+    for i, it in enumerate(items, 1):
+        print(f"[{i:2d}] {it['id'][:40]}\n     问：{it['question'][:80]}\n     参考：{it['answer'][:120]}")
+        for p in it.get("key_points") or ["（未生成）"]:
+            print(f"     - {p}")
+        print()
 
 
 def cmd_rejudge(args) -> None:
@@ -529,6 +600,8 @@ def cmd_rejudge(args) -> None:
         if not f.name.startswith(("ingest_", "route_audit"))
         and (not args.tags or json.loads(f.read_text(encoding="utf-8"))["tag"] in args.tags)
     ]
+    qfile = args.data / "questions.json"
+    points = {it["id"]: it.get("key_points") for it in load_questions(args.data)} if qfile.exists() else {}
     for f in files:
         result = json.loads(f.read_text(encoding="utf-8"))
         rows = [r for r in result["rows"] if "answer" in r]
@@ -537,7 +610,7 @@ def cmd_rejudge(args) -> None:
         changed = 0
         for r in rows:
             old = r["judge"]["score"]
-            r["judge"] = judge(r["question"], r["reference"], r["answer"])
+            r["judge"] = judge(r["question"], r["reference"], r["answer"], key_points=points.get(r["id"]))
             changed += old != r["judge"]["score"]
         result["judge_version"] = JUDGE_VERSION
         result["summary"] = summarize(result["rows"])
@@ -580,6 +653,7 @@ def fix_references(items: list[dict]) -> int:
             if (it["id"] == key or it["id"].endswith(key)) and it["answer"] != answer:
                 it.setdefault("answer_original", it["answer"])
                 it["answer"], it["fix_note"] = answer, note
+                it.pop("key_points", None)  # 参考答案变了，验收要点要重新生成
                 changed += 1
     return changed
 
@@ -724,6 +798,7 @@ def main() -> None:
     p = sub.add_parser("rejudge", help="用当前裁判重新给已有结果打分（不重新检索和生成）")
     p.add_argument("tags", nargs="*", help="只处理这些配置；不填则处理全部")
     p.add_argument("--force", action="store_true", help="已经是当前裁判版本的也重新打分")
+    p.add_argument("--data", type=Path, default=DATA)
     p.set_defaults(func=cmd_rejudge)
 
     p = sub.add_parser(
@@ -731,6 +806,11 @@ def main() -> None:
     )
     p.add_argument("--data", type=Path, default=DATA)
     p.set_defaults(func=cmd_regold)
+
+    p = sub.add_parser("keypoints", help="为每道题生成验收要点（人工核对后裁判按要点逐条打勾）")
+    p.add_argument("--data", type=Path, default=DATA)
+    p.add_argument("--force", action="store_true", help="已有要点的题也重新生成")
+    p.set_defaults(func=cmd_keypoints)
 
     p = sub.add_parser("compare", help="汇总所有评测结果")
     p.set_defaults(func=cmd_compare)

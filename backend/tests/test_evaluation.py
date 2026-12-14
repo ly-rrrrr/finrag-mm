@@ -95,14 +95,14 @@ def test_rejudge_rescores_saved_answers(monkeypatch, tmp_path):
     from evaluation import run
 
     monkeypatch.setattr(run, "RESULTS", tmp_path)
-    monkeypatch.setattr(run, "judge", lambda q, ref, ans: {"score": 2, "reason": "ok"})
+    monkeypatch.setattr(run, "judge", lambda q, ref, ans, key_points=None: {"score": 2, "reason": "ok"})
     rows = [
         {**row(1, 1, 0), "id": "a", "question": "q", "reference": "r", "answer": "x", "category": "Table-x"},
     ]
     result = {"tag": "old", "kb": "k", "kb_config": {}, "options": {}, "time": "t", "rows": rows}
     result.update(summary=summarize(rows), by_lang={})
     (tmp_path / "20261214-0000_old.json").write_text(json.dumps(result), encoding="utf-8")
-    run.cmd_rejudge(SimpleNamespace(tags=[], force=False))
+    run.cmd_rejudge(SimpleNamespace(tags=[], force=False, data=tmp_path / "nodata"))
     saved = json.loads((tmp_path / "20261214-0000_old.json").read_text(encoding="utf-8"))
     assert saved["judge_version"] == run.JUDGE_VERSION
     assert saved["summary"]["accuracy"] == 1.0
@@ -215,3 +215,16 @@ def test_summary_reports_crag_style_rates():
     out = summarize(rows)
     assert out["accuracy"] == 0.25 and out["hallucination"] == 0.25 and out["missing"] == 0.25
     assert out["truthfulness"] == round((1 + 0.5 + 0 - 1) / 4, 2)
+
+
+def test_judge_uses_fixed_key_points_when_reviewed(monkeypatch):
+    from evaluation import run
+
+    prompts = []
+    monkeypatch.setattr(
+        run, "_judge_once", lambda prompt, t: prompts.append(prompt) or {"score": 2, "reason": "r"}
+    )
+    run.judge("q", "ref", "ans", votes=1, key_points=["中信银行", "9.34%"])
+    assert "【验收要点】\n1. 中信银行\n2. 9.34%" in prompts[0] and "不要增删" in prompts[0]
+    run.judge("q", "ref", "ans", votes=1)
+    assert "【验收要点】" not in prompts[1]
