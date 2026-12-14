@@ -42,6 +42,7 @@ const STAT_LABEL: [string, string][] = [
   ['pages_fast', '快速解析页'],
   ['parser', '解析器'],
   ['mineru_sec', 'MinerU 耗时（秒）'],
+  ['text_layer_garbled', '文字层乱码比例（已强制 OCR）'],
   ['mineru_error', 'MinerU 失败（已退回快速解析）'],
   ['pages_docling', 'Docling 解析页'],
   ['route_reasons', '走 Docling 的原因'],

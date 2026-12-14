@@ -228,6 +228,31 @@ def zip_to_blocks(data: bytes, stats: dict | None = None) -> tuple[list[Block], 
     return blocks, len(pages)
 
 
+def _plausible(ch: str) -> bool:
+    o = ord(ch)
+    return (
+        o < 0x250  # 拉丁
+        or 0x370 <= o <= 0x4FF  # 希腊、西里尔
+        or 0x3040 <= o <= 0x30FF  # 日文假名
+        or 0x3400 <= o <= 0x9FFF  # 中日韩统一汉字
+        or 0xAC00 <= o <= 0xD7AF  # 韩文
+        or 0xF900 <= o <= 0xFAFF
+        or 0xFF00 <= o <= 0xFFEF  # 全角
+    )
+
+
+def garbled_ratio(doc, max_pages: int = 30) -> float:
+    """文字层乱码比例：字体缺 ToUnicode 映射时，汉字会被抽成叙利亚文、泰文之类的字符。"""
+    total = bad = 0
+    step = max(1, doc.page_count // max_pages)
+    for i in range(0, doc.page_count, step):
+        for ch in doc[i].get_text():
+            if ch.isalpha():
+                total += 1
+                bad += not _plausible(ch)
+    return bad / total if total else 0.0
+
+
 def parse_pdf_with_mineru(path, progress=None, stats: dict | None = None) -> tuple[list[Block], int]:
     """调用本机 mineru-api 解析整份 PDF。进度按"已用时间 / 预计时间"估算，同时让取消操作能及时生效。"""
     import time
@@ -240,6 +265,11 @@ def parse_pdf_with_mineru(path, progress=None, stats: dict | None = None) -> tup
     s = get_settings()
     with pymupdf.open(path) as doc:
         expected = max(doc.page_count, 1) * s.mineru_sec_per_page
+        garbled = garbled_ratio(doc)
+    # 文字层是乱码时不能直接抽文字，强制整份 OCR（MinerU 的 auto 按整份文档判断，会漏掉这种情况）
+    ocr_mode = "ocr" if garbled >= s.garbled_text_threshold else "auto"
+    if stats is not None and ocr_mode == "ocr":
+        stats["text_layer_garbled"] = round(garbled, 3)
     t0 = time.perf_counter()
 
     def on_status(_status: str) -> None:
@@ -252,6 +282,7 @@ def parse_pdf_with_mineru(path, progress=None, stats: dict | None = None) -> tup
         tier=s.mineru_tier,
         api_key=s.mineru_api_key or None,
         timeout=s.mineru_timeout,
+        ocr_mode=ocr_mode,
         on_status=on_status,
     )
     if stats is not None:

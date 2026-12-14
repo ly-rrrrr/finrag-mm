@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     mineru_api_key: str | None = None
     mineru_timeout: int = 3600
     mineru_sec_per_page: float = 2.0  # 只用来估算进度条
+    # 文字层乱码比例超过它就让 MinerU 走 OCR（德勤那份报告约 75%，正常文档 < 1%）
+    garbled_text_threshold: float = 0.1
     docling_artifacts_path: str | None = None
     docling_batch_pages: int = 8
     # 哪些表格页交给 Docling：complex = 只有合并单元格多的复杂表格；all = 所有带框线的表格页（第一版策略）

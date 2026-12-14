@@ -131,6 +131,7 @@ def test_mineru_client_protocol(tmp_path, monkeypatch):
         if request.method == "POST":
             body = json.loads(request.content)
             assert body["tier"] == "basic" and body["files"][0]["bytes"] == pdf.stat().st_size
+            assert body.get("ocr_mode") == state.get("ocr_mode")
             return httpx.Response(
                 201,
                 json={
@@ -163,6 +164,9 @@ def test_mineru_client_protocol(tmp_path, monkeypatch):
     assert mineru_client.parse_to_zip(pdf, "http://mineru:8000", tier="basic") == b"ZIPDATA"
     assert calls[:2] == [("POST", "/v1/tasks"), ("PUT", "/v1/uploads/t1")]
     assert calls[-1] == ("GET", "/v1/results/t1.zip")
+
+    state.update(polls=0, ocr_mode="ocr")
+    assert mineru_client.parse_to_zip(pdf, "http://mineru:8000", tier="basic", ocr_mode="ocr") == b"ZIPDATA"
 
 
 def test_pdf_parser_mineru_falls_back_when_service_down(tmp_path, monkeypatch):
@@ -318,3 +322,40 @@ def test_mineru_client_cancels_task_when_aborted(tmp_path, monkeypatch):
     with pytest.raises(UserCancelled):
         mineru_client.parse_to_zip(pdf, "http://mineru:8010", on_status=on_status)
     assert calls[-1] == ("POST", "/v1/tasks/t9/cancel")
+
+
+def test_garbled_text_layer_forces_ocr(tmp_path, monkeypatch):
+    from app.ingest import mineru_client, mineru_parser
+    from tests.samples import make_report_pdf
+
+    class Page:
+        def __init__(self, text):
+            self.text = text
+
+        def get_text(self):
+            return self.text
+
+    class Doc:
+        def __init__(self, texts):
+            self.pages = [Page(t) for t in texts]
+            self.page_count = len(texts)
+
+        def __getitem__(self, i):
+            return self.pages[i]
+
+    # 德勤报告的真实情况：「银行」被抽成「ᆀႜ」
+    assert mineru_parser.garbled_ratio(Doc(["ጨԨ߾ਏ ᆀႜ 资本工具 2024"])) >= 0.4
+    assert mineru_parser.garbled_ratio(Doc(["中国银行 Bank of America 2024年"])) == 0
+
+    seen = {}
+
+    def fake_zip(path, api_url, **kw):
+        seen.update(kw)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(mineru_client, "parse_to_zip", fake_zip)
+    monkeypatch.setattr(mineru_parser, "garbled_ratio", lambda doc, max_pages=30: 0.75)
+    stats: dict = {}
+    with pytest.raises(RuntimeError):
+        mineru_parser.parse_pdf_with_mineru(make_report_pdf(tmp_path / "r.pdf"), stats=stats)
+    assert seen["ocr_mode"] == "ocr" and stats["text_layer_garbled"] == 0.75

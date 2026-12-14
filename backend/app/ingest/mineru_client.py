@@ -83,6 +83,7 @@ def parse_to_zip(
     api_key: str | None = None,
     timeout: float = 3600,
     page_range: str = "",
+    ocr_mode: str = "auto",
     on_status=None,
 ) -> bytes:
     """把一个文件交给 MinerU 解析，返回结果 zip 的字节。"""
@@ -95,6 +96,8 @@ def parse_to_zip(
     payload: dict = {"files": [item], "output_formats": ["default"]}
     if tier:
         payload["tier"] = tier
+    if ocr_mode != "auto":
+        payload["ocr_mode"] = ocr_mode  # auto | txt | ocr
 
     # trust_env=False：本机服务不走 HTTP(S)_PROXY（容器里配了模型代理）
     with httpx.Client(timeout=httpx.Timeout(120, connect=15), trust_env=False) as cli:
