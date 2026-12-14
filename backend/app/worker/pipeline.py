@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from loguru import logger
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.models import Chunk, Document, DocumentStatus, IngestJob, JobStatus, utcnow
@@ -70,6 +70,10 @@ def run_pipeline(session: Session, job_id: int, stages: list[Stage] | None = Non
     if job is None:
         raise ValueError(f"任务不存在: {job_id}")
     document = job.document
+    if job.status.is_finished:
+        # 消息被重复投递（acks_late：Worker 重启后 Redis 会把没确认的任务再发一次），任务已经有结果了
+        logger.info(f"[job {job_id}] 已是 {job.status.value} 状态，跳过重复投递")
+        return job.status
     if job.cancel_requested:
         _finish(session, job, document, JobStatus.cancelled, "任务在开始前已取消")
         return job.status
@@ -137,3 +141,22 @@ def _finish(session: Session, job: IngestJob, document: Document, status: JobSta
         JobStatus.cancelled: DocumentStatus.cancelled,
     }[status]
     session.commit()
+
+
+def recover_interrupted_jobs(session: Session) -> int:
+    """Worker 启动时调用：上次 Worker 退出（重启、重新构建、崩溃）时正在跑的任务不会再有人处理，
+    状态会一直停在"入库中"、点取消也只会停在"正在取消…"。这里把它们结束掉：
+    已请求取消的标记为已取消，其余标记为失败并提示重新入库；同时清掉写了一半的切块和向量。
+    排队中的任务不动——它们还在 Redis 队列里，会被正常执行。
+    """
+    jobs = session.scalars(select(IngestJob).where(IngestJob.status == JobStatus.running)).all()
+    for job in jobs:
+        document = job.document
+        _cleanup(session, document)
+        if job.cancel_requested:
+            _finish(session, job, document, JobStatus.cancelled, "已取消")
+        else:
+            _finish(session, job, document, JobStatus.failed, "入库被中断（服务重启），请点「重新入库」")
+    if jobs:
+        logger.warning(f"Worker 启动：结束了 {len(jobs)} 个被中断的入库任务")
+    return len(jobs)

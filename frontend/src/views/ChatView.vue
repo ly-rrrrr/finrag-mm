@@ -2,7 +2,7 @@
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import { ask, chatApi, kbApi } from '@/api'
+import { ask, chatApi, documentApi, kbApi } from '@/api'
 import type { ChatMessage, Citation, Conversation, KnowledgeBase } from '@/api/types'
 import { renderAnswer } from '@/utils/markdown'
 
@@ -235,6 +235,12 @@ onBeforeUnmount(stop)
         </p>
         <p v-if="activeCitation.heading" class="meta">章节：{{ activeCitation.heading }}</p>
         <p class="meta">相关度：{{ activeCitation.score }}</p>
+        <el-button
+          size="small"
+          @click="documentApi.openFile(activeCitation.document_id, activeCitation.page_start)"
+        >
+          查看原文{{ activeCitation.page_start ? `（第 ${activeCitation.page_start} 页）` : '' }}
+        </el-button>
         <pre class="context" v-html="highlightedContext" />
       </template>
     </el-drawer>

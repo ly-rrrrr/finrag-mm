@@ -32,6 +32,22 @@ export const documentApi = {
       })
       .then((r) => r.data)
   },
+  /** 在新标签页打开源文件；PDF 可带页码，浏览器自带的 PDF 阅读器会跳到该页 */
+  async openFile(id: number, page?: number | null) {
+    // 先同步打开空白页（点击事件里打开才不会被拦截弹窗），拿到文件后再跳转
+    const win = window.open('', '_blank')
+    try {
+      const resp = await http.get<Blob>(`/documents/${id}/file`, { responseType: 'blob', timeout: 0 })
+      const url = URL.createObjectURL(resp.data)
+      const target = page ? `${url}#page=${page}` : url
+      if (win) win.location.href = target
+      else window.open(target, '_blank')
+      window.setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000)
+    } catch (err) {
+      win?.close()
+      throw err
+    }
+  },
   reingest: (id: number) => http.post<KbDocument>(`/documents/${id}/reingest`).then((r) => r.data),
   remove: (id: number) => http.delete(`/documents/${id}`),
 }

@@ -2,6 +2,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -112,6 +113,36 @@ async def upload_document(kb_id: int, file: UploadFile, db: DB, user: CurrentUse
 @router.get("/documents/{doc_id}", response_model=DocumentOut)
 async def get_document(doc_id: int, db: DB, user: CurrentUser) -> DocumentOut:
     return _to_out(await _get_owned_doc(db, doc_id, user))
+
+
+_MEDIA_TYPES = {
+    "pdf": "application/pdf",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "txt": "text/plain; charset=utf-8",
+    "md": "text/markdown; charset=utf-8",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+
+@router.get("/documents/{doc_id}/file")
+async def download_document(doc_id: int, db: DB, user: CurrentUser) -> FileResponse:
+    """源文件。PDF / 图片 / 文本以 inline 返回，浏览器可直接预览（前端带上 #page=N 跳到引用页）。"""
+    doc = await _get_owned_doc(db, doc_id, user)
+    path = Path(doc.storage_path)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="源文件不存在")
+    media = _MEDIA_TYPES.get(doc.file_type.lower(), "application/octet-stream")
+    inline = media.startswith(("application/pdf", "image/", "text/"))
+    return FileResponse(
+        path,
+        media_type=media,
+        filename=doc.filename,
+        content_disposition_type="inline" if inline else "attachment",
+    )
 
 
 @router.post("/documents/{doc_id}/reingest", response_model=DocumentOut)

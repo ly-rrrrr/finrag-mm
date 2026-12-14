@@ -95,3 +95,43 @@ def test_missing_file_fails(job_id, tmp_path):
     (tmp_path / "a.txt").unlink()
     with get_sync_sessionmaker()() as s:
         assert run_pipeline(s, job_id) == JobStatus.failed
+
+
+def test_redelivered_task_is_skipped(job_id):
+    with get_sync_sessionmaker()() as s:
+        assert run_pipeline(s, job_id, [("a", 1.0, lambda ctx: None)]) == JobStatus.succeeded
+        # Worker 重启后 Redis 重新投递同一条消息：不能再跑一遍
+        status = run_pipeline(s, job_id, [("a", 1.0, lambda ctx: pytest.fail("should not rerun"))])
+    assert status == JobStatus.succeeded
+
+
+def test_recover_interrupted_jobs(job_id, tmp_path, fake_vector_store):
+    from app.worker.pipeline import recover_interrupted_jobs
+
+    with get_sync_sessionmaker()() as s:
+        job = s.get(IngestJob, job_id)
+        job.status = JobStatus.running  # 模拟 Worker 跑到一半被重启
+        doc2 = Document(
+            kb_id=job.document.kb_id,
+            filename="b.txt",
+            storage_path=str(tmp_path / "b.txt"),
+            file_type="txt",
+            sha256="1" * 64,
+        )
+        cancelling = IngestJob(document=doc2, status=JobStatus.running, cancel_requested=True)
+        queued_doc = Document(
+            kb_id=job.document.kb_id,
+            filename="c.txt",
+            storage_path=str(tmp_path / "c.txt"),
+            file_type="txt",
+            sha256="2" * 64,
+        )
+        queued = IngestJob(document=queued_doc)
+        s.add_all([doc2, cancelling, queued_doc, queued])
+        s.commit()
+        assert recover_interrupted_jobs(s) == 2
+        assert s.get(IngestJob, job_id).status == JobStatus.failed
+        assert "重新入库" in s.get(IngestJob, job_id).message
+        assert cancelling.status == JobStatus.cancelled
+        assert queued.status == JobStatus.queued  # 排队中的不动
+        assert s.get(IngestJob, job_id).document.status == DocumentStatus.failed

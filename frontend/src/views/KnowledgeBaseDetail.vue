@@ -221,7 +221,13 @@ onBeforeUnmount(stopPolling)
   </el-upload>
 
   <el-table v-loading="loading" :data="docs" empty-text="还没有文档">
-    <el-table-column prop="filename" label="文件名" min-width="220" show-overflow-tooltip />
+    <el-table-column label="文件名" min-width="220" show-overflow-tooltip>
+      <template #default="{ row }">
+        <el-link type="primary" :underline="false" title="查看原文" @click="documentApi.openFile(row.id)">
+          {{ row.filename }}
+        </el-link>
+      </template>
+    </el-table-column>
     <el-table-column label="大小" width="100">
       <template #default="{ row }">{{ formatSize(row.file_size) }}</template>
     </el-table-column>

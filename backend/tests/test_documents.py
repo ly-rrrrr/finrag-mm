@@ -102,3 +102,13 @@ async def test_upload_then_worker_runs_pipeline(auth_client, monkeypatch):
     assert job["status"] == "succeeded"
     assert job["progress"] == 1.0
     assert "validate_sec" in job["stats"]
+
+
+async def test_download_source_file(auth_client, enqueued):
+    kb_id = await _create_kb(auth_client)
+    doc = (await _upload(auth_client, kb_id, "报告.pdf", b"%PDF-1.4 source")).json()
+    resp = await auth_client.get(f"/api/documents/{doc['id']}/file")
+    assert resp.status_code == 200
+    assert resp.content == b"%PDF-1.4 source"
+    assert resp.headers["content-type"] == "application/pdf"
+    assert resp.headers["content-disposition"].startswith("inline")
