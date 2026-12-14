@@ -36,16 +36,27 @@ DATA = Path("/data/eval/finrag20")
 RESULTS = Path("/data/eval/results")
 API = "http://localhost:8000/api"
 
-JUDGE_PROMPT = """你是严格的问答评测员。请根据【参考答案】判断【模型回答】是否正确回答了【问题】。
-评分标准：
-- 2 分：关键事实和数值与参考答案一致（允许四舍五入、等价的单位换算和表述差异；额外的正确信息不扣分）
-- 1 分：部分正确（遗漏要点，或数值有小偏差）
-- 0 分：错误、答非所问；或结论是"资料中没有找到 / 无法计算 / 无法确定"——即使附带了部分相关数据，也给 0 分
-只输出 JSON：{{"score": 0 或 1 或 2, "reason": "一句话理由"}}
+JUDGE_PROMPT = """你是严格的问答评测员。按下面三步核对【模型回答】，不要被回答的语气、篇幅或"已说明局限"影响。
+
+第 1 步：把【参考答案】拆成回答这个问题必需的关键要点（1–6 条；数值题的要点是最终数值，列举题每一项算一条）。
+第 2 步：逐条判断模型回答是否明确给出了该要点（数值允许四舍五入和等价单位换算；只说"资料里没有"不算给出）。
+第 3 步：判断模型回答的结论是否与参考答案矛盾（例如选了另一家公司、另一个年份、相反的是 / 否）。
+额外的正确信息不扣分；参考答案之外多列的项目不扣分。
+
+只输出 JSON：
+{{"points": [{{"point": "要点", "covered": true}}], "contradicts": false, "reason": "一句话理由"}}
 
 【问题】{question}
 【参考答案】{reference}
 【模型回答】{answer}"""
+
+
+def rubric_score(points: list[dict], contradicts: bool) -> int:
+    """按要点覆盖率给分：全覆盖 2 分，覆盖一半及以上 1 分，否则 0 分；结论矛盾直接 0 分。"""
+    if contradicts or not points:
+        return 0
+    covered = sum(1 for p in points if p.get("covered") is True) / len(points)
+    return 2 if covered == 1 else 1 if covered >= 0.5 else 0
 
 
 def client() -> httpx.Client:
@@ -177,13 +188,18 @@ def _judge_once(prompt: str, temperature: float) -> dict:
         model=get_settings().judge_model,
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
-        max_tokens=300,
+        max_tokens=800,
     )
     text = resp.choices[0].message.content or ""
     m = re.search(r"\{.*\}", text, re.S)
     try:
         data = json.loads(m.group(0)) if m else {}
-        return {"score": int(data.get("score", 0)), "reason": str(data.get("reason", ""))[:200]}
+        points = [p for p in data.get("points") or [] if isinstance(p, dict)]
+        missing = [str(p.get("point", ""))[:40] for p in points if p.get("covered") is not True]
+        reason = str(data.get("reason", ""))[:200]
+        if missing:
+            reason += f"（未覆盖：{'；'.join(missing)}）"
+        return {"score": rubric_score(points, bool(data.get("contradicts"))), "reason": reason[:300]}
     except (ValueError, TypeError):
         return {"score": 0, "reason": f"裁判输出无法解析：{text[:100]}"}
 
@@ -461,7 +477,7 @@ def render_group_table(results: list[dict]) -> list[str]:
     return lines
 
 
-JUDGE_VERSION = 2  # 2：三票取中位数，"无法回答"一律 0 分
+JUDGE_VERSION = 3  # 2：三票取中位数，"无法回答"一律 0 分；3：拆要点逐条核对，按覆盖率给分
 
 
 def cmd_rejudge(args) -> None:
@@ -492,6 +508,40 @@ def cmd_rejudge(args) -> None:
         print(
             f"{result['tag']}：{len(rows)} 题重新打分，{changed} 题分数变化，准确率 {_fmt(result['summary'].get('accuracy'))}"
         )
+
+
+# 对照原文核实过的参考答案更正（12-14）：键是题目 id 里的唯一片段。原答案保留在 answer_original 里。
+REFERENCE_FIXES = {
+    "苏州科达科技股份有限公司__603660__苏州科达__2020年__年度报告_153.png-1": (
+        "原参考答案算式自相矛盾（算出来是 8,153,385.34，写的是 352,492.45，且漏了其他应收款）。",
+        "期末外币货币性资产折算人民币合计 28,767,316.75 元（货币资金 20,141,931.84 + 应收账款 8,552,712.47"
+        " + 其他应收款 72,672.44）；扣除外币负债 20,541,258.97 元（应付账款 20,188,766.52 + 其他应付款"
+        " 352,492.45）后净额为 8,226,057.78 元。题意有歧义，给出资产合计或净额之一并说明口径即算答对。",
+    ),
+    "德勤：中国银行业2024年上半年发展回顾与展望报告_58.png-2": (
+        "表 3 中兴业银行总资本净额增长 7.99%，最高的是中信银行 9.34%。",
+        "中信银行（总资本净额较 2023 年末增长 9.34%，为表中最高）。",
+    ),
+    "vidore-195": (
+        "第 65 页 Credit Card State Concentrations 表列了 5 个州，原答案漏了 Washington。",
+        "California, Florida, Texas, New York, Washington",
+    ),
+    "东吴证券：保险行业2025年投资策略：资负共振，长期可期_16.png-2": (
+        "原答案「人寿保险」指图例中的「人保寿险」，不是中国人寿（中国人寿峰值在 2022 年）。",
+        "人保寿险：图中只有它的银保新单保费增速在 2021 年处于各年最高点。",
+    ),
+}
+
+
+def fix_references(items: list[dict]) -> int:
+    changed = 0
+    for it in items:
+        for key, (note, answer) in REFERENCE_FIXES.items():
+            if (it["id"] == key or it["id"].endswith(key)) and it["answer"] != answer:
+                it.setdefault("answer_original", it["answer"])
+                it["answer"], it["fix_note"] = answer, note
+                changed += 1
+    return changed
 
 
 _PNG_PAGE = re.compile(r"_(\d+)\.png")
@@ -530,9 +580,10 @@ def cmd_regold(args) -> None:
     path = args.data / "questions.json"
     items = load_questions(args.data)
     changed = fix_gold_pages(items)
-    if changed:
+    fixed_refs = fix_references(items)
+    if changed or fixed_refs:
         path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"questions.json：修正 {changed} 题的标准页")
+    print(f"questions.json：修正 {changed} 题的标准页，{fixed_refs} 题的参考答案")
     by_id = {it["id"]: it for it in items}
     for f in sorted(RESULTS.glob("*.json")):
         if f.name.startswith(("ingest_", "route_audit")):
@@ -545,7 +596,10 @@ def cmd_regold(args) -> None:
                 continue
             r["gold"] = {"file": it["file"], "pages": it["gold_pages"]}
             rank, tol = _stored_rank(r, it), _stored_rank(r, it, tolerance=1)
-            moved += (rank, tol) != (r.get("rank"), r.get("rank_tol1"))
+            moved += (rank, tol) != (r.get("rank"), r.get("rank_tol1")) or r.get("reference") != it["answer"]
+            if r.get("reference") != it["answer"]:
+                r["reference"] = it["answer"]
+                result["judge_version"] = 0  # 参考答案变了，需要 rejudge 重新打分
             r["rank"], r["rank_tol1"] = rank, tol
         if not moved:
             continue
@@ -555,7 +609,9 @@ def cmd_regold(args) -> None:
         }
         f.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         f.with_suffix(".md").write_text(render_report(result), encoding="utf-8")
-        print(f"{result['tag']}：{moved} 题命中排名变化，Hit@1 {_fmt(result['summary'].get('hit@1'))}")
+        print(
+            f"{result['tag']}：{moved} 题的标准页或参考答案有变化，Hit@1 {_fmt(result['summary'].get('hit@1'))}"
+        )
 
 
 def cmd_compare(args) -> None:
@@ -630,7 +686,9 @@ def main() -> None:
     p.add_argument("--force", action="store_true", help="已经是当前裁判版本的也重新打分")
     p.set_defaults(func=cmd_rejudge)
 
-    p = sub.add_parser("regold", help="修正 FinRAGBench 标准页并重算已有结果的命中率")
+    p = sub.add_parser(
+        "regold", help="修正标准页和参考答案，并重算已有结果的命中率（之后用 rejudge 重新打分）"
+    )
     p.add_argument("--data", type=Path, default=DATA)
     p.set_defaults(func=cmd_regold)
 

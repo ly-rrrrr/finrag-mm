@@ -118,6 +118,7 @@ def test_regold_fixes_finrag_pages_and_recomputes_ranks(tmp_path, monkeypatch):
     item = {
         "id": "finrag-报告_16.png-2",
         "lang": "zh",
+        "answer": "r",
         "file": "报告.pdf",
         "gold_pages": [13],
         "source_pages": [15],
@@ -171,3 +172,32 @@ def test_summary_reports_recall_before_rerank():
     rows = [{**base, "recall_rank": 12}, {**base, "recall_rank": None}]
     assert summarize(rows)["recall@cand"] == 0.5
     assert summarize([base])["recall@cand"] is None
+
+
+def test_rubric_judge_scores_by_covered_points(monkeypatch):
+    from types import SimpleNamespace
+
+    from evaluation import run
+
+    assert run.rubric_score([{"covered": True}, {"covered": True}], False) == 2
+    assert run.rubric_score([{"covered": True}, {"covered": False}], False) == 1
+    assert run.rubric_score([{"covered": True}, {"covered": False}, {"covered": False}], False) == 0
+    assert run.rubric_score([{"covered": True}], True) == 0  # 结论矛盾
+
+    # vidore-20 那种"语气谨慎但内容对不上"的回答：要点全未覆盖 → 0 分，理由里列出缺了什么
+    reply = (
+        '{"points": [{"point": "Money market", "covered": false}, {"point": "Corporate debt", "covered": false}],'
+        ' "contradicts": false, "reason": "回答给的是 2025 年目标配置"}'
+    )
+    fake = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(
+                create=lambda **kw: SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content=reply))]
+                )
+            )
+        )
+    )
+    monkeypatch.setattr("app.services.llm.sync_client", lambda: fake)
+    out = run._judge_once("p", 0)
+    assert out["score"] == 0 and "Money market" in out["reason"]
