@@ -80,6 +80,10 @@ def cmd_ingest(args) -> None:
     existing = {d["filename"]: d for d in c.get(f"/knowledge-bases/{kb['id']}/documents").json()}
     for pdf in sorted((args.data / "docs").glob("*.pdf")):
         if pdf.name in existing:
+            d = existing[pdf.name]
+            if d["latest_job"] and d["latest_job"]["status"] in ("failed", "cancelled"):
+                c.post(f"/documents/{d['id']}/reingest").raise_for_status()  # 上次失败的自动重新入库
+                print(f"重新入库 {pdf.name}")
             continue
         with pdf.open("rb") as fh:
             resp = c.post(
