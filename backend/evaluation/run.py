@@ -234,6 +234,7 @@ def cmd_run(args) -> None:
             ],
             "search_stats": search["stats"],
         }
+        row["recall_rank"] = _stored_rank({"retrieved": search["stats"].pop("recall", None) or []}, item)
         if not args.no_answer:
             conv = c.post(
                 f"/knowledge-bases/{kb['id']}/conversations", json={"title": f"[评测] {item['id']}"}
@@ -248,7 +249,7 @@ def cmd_run(args) -> None:
             citations = next((d["citations"] for e, d in events if e == "citations"), [])
             row.update(
                 answer=answer,
-                answer_stats=done.get("stats", {}),
+                answer_stats={k: v for k, v in done.get("stats", {}).items() if k != "recall"},
                 citation_hit=first_hit_rank(citations, item, tolerance=1) is not None,
                 judge=judge(item["question"], item["answer"], answer),
             )
@@ -298,6 +299,11 @@ def summarize(rows: list[dict]) -> dict:
         "hit@8": hit(8),
         "hit@8±1": hit(8, "rank_tol1"),
         "mrr": round(sum(1 / r["rank"] for r in rows if r["rank"]) / n, 3),
+        "recall@cand": (
+            round(sum(1 for r in rows if r.get("recall_rank")) / n, 3)
+            if any("recall_rank" in r for r in rows)
+            else None
+        ),
         "retrieve_ms": avg([r["search_stats"].get("retrieve_ms") for r in rows]),
         "rerank_ms": avg([r["search_stats"].get("rerank_ms") for r in rows]),
         "refine_rate": round(sum(len(r["search_stats"].get("rounds") or []) > 1 for r in rows) / n, 3),
@@ -321,6 +327,7 @@ COLUMNS = [
     ("hit@8", "Hit@8"),
     ("hit@8±1", "Hit@8±1"),
     ("mrr", "MRR"),
+    ("recall@cand", "精排前召回"),
     ("refine_rate", "补检率"),
     ("accuracy", "答案准确率"),
     ("avg_score", "平均分(0-2)"),
@@ -414,7 +421,8 @@ def render_details(rows: list[dict]) -> list[str]:
             f"- **得分**：{j.get('score', '-')}" + (f"（投票 {votes}）" if votes else ""),
             f"- **检索**：标准页 {Path(str(gold.get('file', ''))).stem[:30]} 第 {gold_pages} 页，"
             f"命中排名 {r.get('rank') or '未命中'}"
-            + (f"（±1 页：{r.get('rank_tol1')}）" if r.get("rank_tol1") else ""),
+            + (f"（±1 页：{r.get('rank_tol1')}）" if r.get("rank_tol1") else "")
+            + (f"；精排前召回排名 {r.get('recall_rank') or '未进候选'}" if "recall_rank" in r else ""),
             f"- **检索结果**：{retrieved_text}",
             "",
             f"**问题**：{r['question']}",

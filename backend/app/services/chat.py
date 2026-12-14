@@ -96,6 +96,7 @@ async def answer_stream(
                 yield "error", {"message": stats["error"]}
             span.update(output=answer, metadata={"rounds": len(stats.get("rounds") or [])})
 
+        stats.pop("recall", None)  # 召回明细只给检索接口和评测用，不存进消息
         stats["total_ms"] = round((time.perf_counter() - t0) * 1000)
         rounds = stats.get("rounds") or []
         logger.info(

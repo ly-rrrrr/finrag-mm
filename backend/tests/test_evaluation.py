@@ -143,7 +143,15 @@ def test_regold_fixes_finrag_pages_and_recomputes_ranks(tmp_path, monkeypatch):
         "citation_hit": True,
         "judge": {"score": 2, "reason": "", "votes": [2, 2, 2]},
     }
-    result = {"tag": "t", "kb": "k", "kb_config": {}, "options": {}, "time": "", "judge_version": 2, "rows": [row]}
+    result = {
+        "tag": "t",
+        "kb": "k",
+        "kb_config": {},
+        "options": {},
+        "time": "",
+        "judge_version": 2,
+        "rows": [row],
+    }
     (results / "x.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(run, "RESULTS", results)
 
@@ -154,3 +162,12 @@ def test_regold_fixes_finrag_pages_and_recomputes_ranks(tmp_path, monkeypatch):
     saved = json.loads((results / "x.json").read_text(encoding="utf-8"))
     assert saved["rows"][0]["rank"] == 1
     assert saved["summary"]["hit@1"] == 1.0
+
+
+def test_summary_reports_recall_before_rerank():
+    from evaluation.run import summarize
+
+    base = {"rank": None, "rank_tol1": None, "search_stats": {}}
+    rows = [{**base, "recall_rank": 12}, {**base, "recall_rank": None}]
+    assert summarize(rows)["recall@cand"] == 0.5
+    assert summarize([base])["recall@cand"] is None
