@@ -122,6 +122,7 @@ watch(
             {{ parents[c.parent_id] ? '收起上下文' : '上下文' }}
           </el-button>
         </div>
+        <div v-if="c.context" class="ctx" title="入库时由大模型生成，只用于检索，不会改动原文">检索上下文：{{ c.context }}</div>
         <!-- eslint-disable-next-line vue/no-v-html -->
         <div class="content" v-html="renderMarkdown(c.content)" />
         <div v-if="images[c.id]" class="image">
@@ -192,6 +193,14 @@ watch(
 }
 .content :deep(p) {
   margin: 0.2em 0;
+}
+.ctx {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  padding: 4px 8px;
+  border-radius: 4px;
+  margin-bottom: 6px;
 }
 .image img {
   max-width: 100%;

@@ -153,6 +153,7 @@ class Chunk(Base):
     page_end: Mapped[int | None] = mapped_column(Integer, default=None)
     # 图片切块对应的原图（按内容 sha256 存在 UPLOAD_DIR/images/ 下），问答时可以带原图回看
     image_sha256: Mapped[str | None] = mapped_column(String(64), default=None)
+    context: Mapped[str | None] = mapped_column(Text, default=None)  # LLM 写的检索用上下文，原文不变
 
 
 class ImageCaption(Base):
@@ -163,6 +164,16 @@ class ImageCaption(Base):
     sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
     model: Mapped[str] = mapped_column(String(64))
     caption: Mapped[str] = mapped_column(Text)  # 空字符串表示 VLM 判定为无信息量的装饰图
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ChunkContextCache(Base):
+    """父块上下文缓存：键 = sha256(模型#版本 + 文档标题 + 章节 + 正文)，重新入库同一份文档不再调用 LLM。"""
+
+    __tablename__ = "chunk_contexts"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    context: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

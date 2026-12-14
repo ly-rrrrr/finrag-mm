@@ -119,6 +119,7 @@ class ChunkOut(ORMModel):
     page_start: int | None
     page_end: int | None
     image_sha256: str | None = None
+    context: str | None = None
 
 
 class ChunkPage(BaseModel):

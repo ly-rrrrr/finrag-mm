@@ -1,8 +1,9 @@
-"""入库阶段：校验 → 解析 → 图片描述 → 切块 → 向量化 → 写索引。
+"""入库阶段：校验 → 解析 → 图片描述 → 切块 → 上下文增强 → 向量化 → 写索引。
 
 每个阶段都在循环里调用 ``ctx.report()``，因此任意阶段都能在几秒内响应"取消"。
 """
 
+import hashlib
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from sqlalchemy import delete, select
 from app.core.config import get_settings
 from app.ingest.chunking import build_chunks, document_title, embedding_text
 from app.ingest.parsers import Block, ParsedDocument, parse_file
-from app.models import Chunk, ImageCaption
+from app.models import Chunk, ChunkContextCache, ImageCaption
 from app.services import llm, sparse, storage, vector_store
 from app.worker.pipeline import IngestContext, Stage, validate_file
 
@@ -171,6 +172,7 @@ def chunk_stage(ctx: IngestContext) -> None:
     session.execute(delete(Chunk).where(Chunk.document_id == doc.id))
 
     children: list[tuple[Chunk, str]] = []
+    family: list[tuple[Chunk, list[Chunk]]] = []
     for p in parents:
         parent = Chunk(
             document_id=doc.id,
@@ -182,6 +184,8 @@ def chunk_stage(ctx: IngestContext) -> None:
         )
         session.add(parent)
         session.flush()
+        kids: list[Chunk] = []
+        family.append((parent, kids))
         for c in p.children:
             child = Chunk(
                 document_id=doc.id,
@@ -195,20 +199,87 @@ def chunk_stage(ctx: IngestContext) -> None:
                 image_sha256=c.image_sha256,
             )
             session.add(child)
+            kids.append(child)
             children.append((child, p.heading))
     session.flush()
     if not children:
         raise ValueError("没有解析出任何文本内容（可能是扫描件且未启用 VLM）")
     ctx.data["children"] = children
+    ctx.data["family"] = family
     ctx.stats.update(parent_chunks=len(parents), child_chunks=len(children))
     ctx.report(1.0, f"切块完成：{len(parents)} 个父块，{len(children)} 个子块")
+
+
+def context_stage(ctx: IngestContext) -> None:
+    """上下文增强：每个父块调用一次 LLM，说明写到父块和它的所有子块上（只用于检索，不改原文）。"""
+    settings = get_settings()
+    family: list[tuple[Chunk, list[Chunk]]] = ctx.data.get("family") or []
+    if not family:
+        return
+    if not (kb_option(ctx, "chunk_context", settings.chunk_context_enabled) and settings.llm_api_key):
+        ctx.stats["context_skipped"] = True
+        ctx.report(1.0, "未启用上下文增强")
+        return
+
+    title = document_title(ctx.document.filename)
+    version = f"{settings.chunk_context_model or settings.chat_model}#{llm.CONTEXT_VERSION}"
+    keys = [
+        hashlib.sha256(f"{version}\n{title}\n{p.heading or ''}\n{p.content}".encode()).hexdigest()
+        for p, _ in family
+    ]
+    cached = {
+        row.key: row.context
+        for row in ctx.session.scalars(select(ChunkContextCache).where(ChunkContextCache.key.in_(set(keys))))
+    }
+    contexts: dict[str, str] = dict(cached)
+    todo = {k: p for k, (p, _) in zip(keys, family, strict=True) if k not in cached}
+    failed = done = 0
+    if todo:
+        executor = ThreadPoolExecutor(max_workers=settings.chunk_context_concurrency)
+        try:
+            futures = {
+                executor.submit(llm.contextualize, title, p.heading or "", p.content): k
+                for k, p in todo.items()
+            }
+            pending = set(futures)
+            while pending:
+                finished, pending = wait(pending, timeout=2, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    key = futures[fut]
+                    try:
+                        text = fut.result()
+                        if text:
+                            contexts[key] = text
+                            ctx.session.merge(ChunkContextCache(key=key, context=text))
+                    except Exception as exc:  # noqa: BLE001 - 单块失败只是少一句说明，不影响入库
+                        failed += 1
+                        logger.warning(f"上下文生成失败: {exc}")
+                    done += 1
+                ctx.report(done / len(todo), f"上下文增强 {done}/{len(todo)}")
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    for key, (parent, kids) in zip(keys, family, strict=True):
+        text = contexts.get(key)
+        if text:
+            parent.context = text
+            for kid in kids:
+                kid.context = text
+    ctx.session.flush()
+    ctx.stats.update(context_calls=len(todo), context_cached=len(cached), context_failed=failed)
+    ctx.report(
+        1.0,
+        f"上下文增强完成：{len(family)} 个父块，复用缓存 {len(cached)}，调用 LLM {len(todo)} 次，失败 {failed}",
+    )
 
 
 def embed_stage(ctx: IngestContext) -> None:
     settings = get_settings()
     children: list[tuple[Chunk, str]] = ctx.data["children"]
     title = document_title(ctx.document.filename)
-    texts = [embedding_text(heading, chunk.content, title) for chunk, heading in children]
+    texts = [
+        embedding_text(heading, chunk.content, title, chunk.context or "") for chunk, heading in children
+    ]
     vectors: list[list[float]] = []
     batch = settings.embedding_batch_size
     for start in range(0, len(texts), batch):
@@ -251,6 +322,7 @@ INGEST_STAGES: list[Stage] = [
     ("parse", 0.2, parse_stage),
     ("caption", 0.35, caption_stage),
     ("chunk", 0.03, chunk_stage),
-    ("embed", 0.3, embed_stage),
+    ("context", 0.2, context_stage),
+    ("embed", 0.15, embed_stage),
     ("index", 0.1, index_stage),
 ]

@@ -47,6 +47,7 @@ class _Stream:
 class FakeLLM:
     def __init__(self):
         self.caption_calls = 0
+        self.context_calls = 0
         self.embed_calls = 0
         self.chat_requests: list[dict] = []
         self.answer_pieces = ["根据资料，", "2024年营业收入为", "3,375亿元[1]。"]
@@ -58,6 +59,12 @@ class FakeLLM:
     def caption_image(self, image: bytes, mime: str = "image/png", context: str | None = None) -> str:
         self.caption_calls += 1
         return "柱状图：2020-2024 年营业收入趋势，2024 年为 3,375 亿元"
+
+    def contextualize(self, title: str, heading: str, content: str) -> str:
+        self.context_calls += 1
+        if "不良贷款" in content:
+            return f"{title} 的资产质量情况，含不良贷款率、拨备覆盖率表格"
+        return f"{title}：{heading or '正文'}"
 
     def embed(self, texts: list[str], task: str = "retrieval.passage") -> list[list[float]]:
         self.embed_calls += 1
@@ -94,5 +101,5 @@ class FakeLLM:
         return SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
 
     def install(self, monkeypatch) -> None:
-        for name in ("caption_image", "embed", "aembed_query", "arerank", "async_client"):
+        for name in ("caption_image", "contextualize", "embed", "aembed_query", "arerank", "async_client"):
             monkeypatch.setattr(llm, name, getattr(self, name))

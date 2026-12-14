@@ -181,3 +181,43 @@ def test_kb_config_overrides_parser_and_vlm(tmp_path, fake_llm):
     assert stats["pdf_parser"] == "fast"
     assert "docling_unavailable" not in stats  # fast 模式不会尝试 Docling
     assert fake_llm.caption_calls == 0
+
+
+def test_context_stage_enriches_chunks_and_caches(tmp_path, fake_llm, memory_qdrant, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "chunk_context_enabled", True)
+    seen_texts: list[str] = []
+    real_embed = fake_llm.embed
+    monkeypatch.setattr(
+        "app.services.llm.embed",
+        lambda texts, task="retrieval.passage": seen_texts.extend(texts) or real_embed(texts),
+    )
+    job_id, kb_id = _make_job(make_report_pdf(tmp_path / "ctx.pdf"))
+    with get_sync_sessionmaker()() as s:
+        assert run_pipeline(s, job_id, INGEST_STAGES) == JobStatus.succeeded
+        job = s.get(IngestJob, job_id)
+        parents = job.stats["parent_chunks"]
+        assert job.stats["context_calls"] == parents == fake_llm.context_calls
+        child = s.scalars(
+            select(Chunk).where(Chunk.document_id == job.document_id, Chunk.level == "child")
+        ).first()
+        parent = s.get(Chunk, child.parent_id)
+        assert child.context and child.context == parent.context
+        assert child.content and child.context not in child.content  # 原文不变
+    assert any(child.context in t for t in seen_texts)  # 上下文拼进了向量化文本
+
+    # 同名同内容的文档再入库（如评测重建知识库）：全部命中缓存，不再调用 LLM
+    (tmp_path / "again").mkdir()
+    with get_sync_sessionmaker()() as s:
+        other = KnowledgeBase(name="kb2", owner_id=s.get(KnowledgeBase, kb_id).owner_id)
+        s.add(other)
+        s.commit()
+        other_id = other.id
+    job2, _ = _make_job(make_report_pdf(tmp_path / "again" / "ctx.pdf"), kb_id=other_id)
+    calls = fake_llm.context_calls
+    with get_sync_sessionmaker()() as s:
+        assert run_pipeline(s, job2, INGEST_STAGES) == JobStatus.succeeded
+        stats = s.get(IngestJob, job2).stats
+    assert stats["context_cached"] == parents and stats["context_calls"] == 0
+    assert fake_llm.context_calls == calls

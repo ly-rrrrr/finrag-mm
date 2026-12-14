@@ -114,6 +114,37 @@ def caption_image(image: bytes, mime: str = "image/png", context: str | None = N
     return "" if text.startswith(NO_INFO) or len(text) < 8 else text
 
 
+CONTEXT_PROMPT = """你在为一份文档建立检索索引。下面是《{title}》中的一段内容{heading}。
+请用 1–2 句话说明这段内容讲的是什么，让它脱离原文也能被检索到：
+- 写明主体（公司 / 机构）、时间或报告期，以及涉及的科目、指标、表格或图表名称；
+- 如果有表格，说明表格统计的对象、维度（如按类别、按地区、按年份）和合计项的名称；
+- 只陈述内容里有的信息，不要写具体数值，不要推测和评价；
+- 用与原文相同的语言回答，中文不超过 100 字，英文不超过 60 词，直接输出这段说明。
+
+<content>
+{content}
+</content>"""
+CONTEXT_VERSION = 1  # 改提示词时加一，让旧的上下文缓存失效
+
+
+def contextualize(title: str, heading: str, content: str) -> str:
+    """给一个父块写检索用的上下文说明（Contextual Retrieval）。"""
+    s = get_settings()
+    prompt = CONTEXT_PROMPT.format(
+        title=title or "未命名文档",
+        heading=f"（章节：{heading}）" if heading else "",
+        content=content[:4000],
+    )
+    resp = sync_client().chat.completions.create(
+        model=s.chunk_context_model or s.chat_model,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=300,
+        temperature=0.1,
+        extra_body=s.chat_extra_body or None,
+    )
+    return " ".join((resp.choices[0].message.content or "").split())[:400]
+
+
 REREAD_PROMPT = """请根据问题读取这张图（图表 / 表格 / 截图），只写和问题有关、图上看得到的信息：
 - 列出问题涉及的系列、类别和对应数值，标明单位；注意按图例颜色区分系列，不要张冠李戴；
 - 图上没标数值时写"约"并说明是按刻度估读，读不出就写"图中无法读出"；

@@ -16,6 +16,7 @@ os.environ.update(
     REDIS_URL="redis://127.0.0.1:1/0",
     LLM_API_KEY="test-key",
     EMBEDDING_DIM="64",
+    CHUNK_CONTEXT_ENABLED="false",  # 需要上下文增强的用例用 FakeLLM 并自己打开
     PDF_PARSER="auto",  # 测试环境没有 MinerU 服务；需要 MinerU 的用例自己指定
 )
 

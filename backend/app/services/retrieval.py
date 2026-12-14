@@ -101,7 +101,10 @@ async def retrieve(
         try:
             ranked = await llm.arerank(
                 query,
-                [embedding_text(c.heading or "", c.content, document_title(f)) for c, f, _ in ordered],
+                [
+                    embedding_text(c.heading or "", c.content, document_title(f), c.context or "")
+                    for c, f, _ in ordered
+                ],
                 top_n=top_n,
             )
             selected = [(ordered[i], score) for i, score in ranked]

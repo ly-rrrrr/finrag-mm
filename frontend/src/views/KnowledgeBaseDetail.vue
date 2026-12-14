@@ -25,6 +25,7 @@ const STAGE_LABEL: Record<string, string> = {
   parse: '解析',
   caption: '图片描述',
   chunk: '切块',
+  context: '上下文增强',
   embed: '向量化',
   index: '写入索引',
 }
@@ -42,6 +43,9 @@ const STAT_LABEL: [string, string][] = [
   ['pages_fast', '快速解析页'],
   ['parser', '解析器'],
   ['mineru_sec', 'MinerU 耗时（秒）'],
+  ['context_calls', '上下文增强调用 LLM'],
+  ['context_cached', '上下文复用缓存'],
+  ['context_failed', '上下文生成失败'],
   ['text_layer_garbled', '文字层乱码比例（已强制 OCR）'],
   ['mineru_error', 'MinerU 失败（已退回快速解析）'],
   ['pages_docling', 'Docling 解析页'],

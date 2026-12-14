@@ -94,6 +94,11 @@ class Settings(BaseSettings):
     vlm_enabled: bool = True
     # 研报里的图表多是矢量路径画的（不是嵌入图片），按区域渲染成 PNG 交给 VLM 描述
     vector_charts_enabled: bool = True
+    # 上下文增强（Contextual Retrieval）：入库时让 LLM 给每个父块写 1–2 句"这段在讲什么"，
+    # 拼进子块的向量化 / BM25 / 精排文本，解决表格、无主语段落脱离上下文后检索不到的问题
+    chunk_context_enabled: bool = True
+    chunk_context_model: str | None = None  # 默认用 CHAT_MODEL
+    chunk_context_concurrency: int = 8
     parent_chunk_chars: int = 1800
     child_chunk_chars: int = 450
     child_chunk_overlap: int = 60

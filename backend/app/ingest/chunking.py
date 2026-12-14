@@ -216,11 +216,12 @@ def document_title(filename: str | None) -> str:
     return " ".join(re.sub(r"_+", " ", stem).split())
 
 
-def embedding_text(heading: str, content: str, title: str = "") -> str:
+def embedding_text(heading: str, content: str, title: str = "", context: str = "") -> str:
     """向量化 / 精排时把文档标题和章节路径拼在前面。
 
     金融文档里大量段落没有主语（"营业收入同比增长 3%"是哪家公司、哪一年的？），各家年报里也有大量同名表格，
     带上"文档 > 章节"后，"工商银行 2023 年 AAA 评级"这类问题才能和正确的那份文档对上。
     """
     prefix = " > ".join(x for x in (title, heading) if x)
-    return f"{prefix}\n{content}" if prefix else content
+    head = "\n".join(x for x in (prefix, context) if x)  # context：入库时 LLM 写的"这段在讲什么"
+    return f"{head}\n{content}" if head else content
