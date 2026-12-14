@@ -179,15 +179,18 @@ def test_rubric_judge_scores_by_covered_points(monkeypatch):
 
     from evaluation import run
 
-    assert run.rubric_score([{"covered": True}, {"covered": True}], False) == 2
-    assert run.rubric_score([{"covered": True}, {"covered": False}], False) == 1
-    assert run.rubric_score([{"covered": True}, {"covered": False}, {"covered": False}], False) == 0
-    assert run.rubric_score([{"covered": True}], True) == 0  # 结论矛盾
+    both = [{"covered": True}, {"covered": True}]
+    half = [{"covered": True}, {"covered": False}]
+    assert run.normalize_grade("correct", both) == "correct"
+    assert run.normalize_grade("correct", half) == "partial"  # 标签和要点不一致时按要点
+    assert run.normalize_grade("correct", [{"covered": False}]) == "missing"
+    assert run.normalize_grade("incorrect", both) == "incorrect"
+    assert run.normalize_grade("胡说", both) == "missing"
 
     # vidore-20 那种"语气谨慎但内容对不上"的回答：要点全未覆盖 → 0 分，理由里列出缺了什么
     reply = (
         '{"points": [{"point": "Money market", "covered": false}, {"point": "Corporate debt", "covered": false}],'
-        ' "contradicts": false, "reason": "回答给的是 2025 年目标配置"}'
+        ' "grade": "correct", "reason": "回答给的是 2025 年目标配置"}'
     )
     fake = SimpleNamespace(
         chat=SimpleNamespace(
@@ -200,4 +203,15 @@ def test_rubric_judge_scores_by_covered_points(monkeypatch):
     )
     monkeypatch.setattr("app.services.llm.sync_client", lambda: fake)
     out = run._judge_once("p", 0)
-    assert out["score"] == 0 and "Money market" in out["reason"]
+    assert out["score"] == 0 and out["grade"] == "missing" and "Money market" in out["reason"]
+
+
+def test_summary_reports_crag_style_rates():
+    from evaluation.run import summarize
+
+    base = {"rank": 1, "rank_tol1": 1, "search_stats": {}, "citation_hit": True, "answer_stats": {}}
+    grades = ["correct", "partial", "incorrect", "missing"]
+    rows = [{**base, "judge": {"score": {"correct": 2, "partial": 1}.get(g, 0), "grade": g}} for g in grades]
+    out = summarize(rows)
+    assert out["accuracy"] == 0.25 and out["hallucination"] == 0.25 and out["missing"] == 0.25
+    assert out["truthfulness"] == round((1 + 0.5 + 0 - 1) / 4, 2)

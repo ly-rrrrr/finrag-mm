@@ -36,28 +36,43 @@ DATA = Path("/data/eval/finrag20")
 RESULTS = Path("/data/eval/results")
 API = "http://localhost:8000/api"
 
-JUDGE_PROMPT = """你是严格的问答评测员。按下面三步核对【模型回答】，不要被回答的语气、篇幅或"已说明局限"影响。
+# 判分标准参照 OpenAI SimpleQA（correct / incorrect / not attempted 三分类、数值按有效数字判）
+# 和 Meta CRAG（"答错"比"不答"罚得更重：truthfulness = 准确率 − 幻觉率），
+# 列举 / 开放题加一个 partial（参照 RAGAS factual correctness 的要点召回）。
+JUDGE_PROMPT = """你是 RAG 问答评测员。把【模型回答】判为四类之一：
+- correct：给出了参考答案中回答问题所需的全部要点，且与参考答案没有任何矛盾。
+- partial：给出了部分要点（如列举题只答出一部分），其余缺失，但没有与参考答案矛盾的内容。
+- incorrect：有任何一处与参考答案矛盾（选错对象 / 年份 / 数值、是否相反），即使措辞含糊或同时附带了正确信息。
+- missing：没有给出参考答案的要点，例如"资料中没有找到 / 无法计算 / 需要更多信息"，且没有矛盾内容。
 
-第 1 步：把【参考答案】拆成回答这个问题必需的关键要点（1–6 条；数值题的要点是最终数值，列举题每一项算一条）。
-  参考答案里的计算过程、分项数字、括号里的补充说明不算要点，除非问题明确问到；参考答案写明"答出其一即可"的，合并成一条要点。
-第 2 步：逐条判断模型回答是否明确给出了该要点（数值允许四舍五入和等价单位换算；只说"资料里没有"不算给出）。
-第 3 步：判断模型回答的结论是否与参考答案矛盾（例如选了另一家公司、另一个年份、相反的是 / 否）。
-额外的正确信息不扣分；参考答案之外多列的项目不扣分。
+判定规则：
+1. 只看语义，不看措辞、顺序和语言（中英文等价）。
+2. 数值以参考答案的最后一位有效数字为准，四舍五入后一致即可，等价的单位换算也算一致；"约 / 超过"之类不能确认也不矛盾的模糊数值按未给出处理。
+3. 参考答案里的计算过程、分项数字和括号中的补充说明不是要点，除非问题明确问到；写明"答出其一即可"的满足其一即可。
+4. 回答里额外的正确信息不扣分；但额外内容里出现与参考答案矛盾的结论，判 incorrect。
+5. 回答先说"资料中没有"、随后又给出了答案的，按给出的答案判。
+6. 不要被回答的语气、篇幅、引用格式或"已说明局限"影响。
 
-只输出 JSON：
-{{"points": [{{"point": "要点", "covered": true}}], "contradicts": false, "reason": "一句话理由"}}
+先在 points 里列出参考答案的要点（1–6 条，列举题每一项一条）并标注是否覆盖，再给出 grade。只输出 JSON：
+{{"points": [{{"point": "要点", "covered": true}}], "grade": "correct", "reason": "一句话理由"}}
 
 【问题】{question}
 【参考答案】{reference}
 【模型回答】{answer}"""
 
+GRADE_SCORE = {"correct": 2, "partial": 1, "missing": 0, "incorrect": 0}
+GRADE_LABEL = {"correct": "正确", "partial": "部分正确", "incorrect": "答错", "missing": "未作答"}
+CRAG_SCORE = {"correct": 1.0, "partial": 0.5, "missing": 0.0, "incorrect": -1.0}
 
-def rubric_score(points: list[dict], contradicts: bool) -> int:
-    """按要点覆盖率给分：全覆盖 2 分，覆盖一半及以上 1 分，否则 0 分；结论矛盾直接 0 分。"""
-    if contradicts or not points:
-        return 0
-    covered = sum(1 for p in points if p.get("covered") is True) / len(points)
-    return 2 if covered == 1 else 1 if covered >= 0.5 else 0
+
+def normalize_grade(grade: str, points: list[dict]) -> str:
+    """裁判偶尔给出和要点自相矛盾的标签：标了 correct 却有要点没覆盖，按 partial / missing 处理。"""
+    grade = grade if grade in GRADE_SCORE else "missing"
+    if grade == "correct" and points:
+        covered = sum(1 for p in points if p.get("covered") is True)
+        if covered < len(points):
+            grade = "partial" if covered else "missing"
+    return grade
 
 
 def client() -> httpx.Client:
@@ -196,13 +211,14 @@ def _judge_once(prompt: str, temperature: float) -> dict:
     try:
         data = json.loads(m.group(0)) if m else {}
         points = [p for p in data.get("points") or [] if isinstance(p, dict)]
+        grade = normalize_grade(str(data.get("grade", "")).strip().lower(), points)
         missing = [str(p.get("point", ""))[:40] for p in points if p.get("covered") is not True]
         reason = str(data.get("reason", ""))[:200]
         if missing:
             reason += f"（未覆盖：{'；'.join(missing)}）"
-        return {"score": rubric_score(points, bool(data.get("contradicts"))), "reason": reason[:300]}
+        return {"score": GRADE_SCORE[grade], "grade": grade, "reason": reason[:300]}
     except (ValueError, TypeError):
-        return {"score": 0, "reason": f"裁判输出无法解析：{text[:100]}"}
+        return {"score": 0, "grade": "missing", "reason": f"裁判输出无法解析：{text[:100]}"}
 
 
 def judge(question: str, reference: str, answer: str, votes: int = JUDGE_VOTES) -> dict:
@@ -213,7 +229,10 @@ def judge(question: str, reference: str, answer: str, votes: int = JUDGE_VOTES) 
     scores = sorted(r["score"] for r in results)
     median = scores[len(scores) // 2]
     chosen = next(r for r in results if r["score"] == median)
-    return {"score": median, "reason": chosen["reason"], "votes": [r["score"] for r in results]}
+    out = {"score": median, "reason": chosen["reason"], "votes": [r["score"] for r in results]}
+    if "grade" in chosen:
+        out["grade"] = chosen["grade"]
+    return out
 
 
 def cmd_run(args) -> None:
@@ -300,6 +319,19 @@ def cmd_run(args) -> None:
     print(render_summary_table([result]))
 
 
+def _grade_rates(judged: list[dict]) -> dict:
+    """CRAG 风格：幻觉率（答错）、未答率，truthfulness = 1 / 0.5 / 0 / −1 的平均。旧结果没有 grade 时不统计。"""
+    grades = [r["judge"].get("grade") for r in judged]
+    if not all(grades):
+        return {}
+    n = len(grades)
+    return {
+        "hallucination": round(grades.count("incorrect") / n, 3),
+        "missing": round(grades.count("missing") / n, 3),
+        "truthfulness": round(sum(CRAG_SCORE[g] for g in grades) / n, 2),
+    }
+
+
 def summarize(rows: list[dict]) -> dict:
     if not rows:
         return {}
@@ -334,6 +366,7 @@ def summarize(rows: list[dict]) -> dict:
             accuracy=round(sum(r["judge"]["score"] == 2 for r in judged) / len(judged), 3),
             avg_score=round(statistics.mean(r["judge"]["score"] for r in judged), 2),
             citation_hit=round(sum(r["citation_hit"] for r in judged) / len(judged), 3),
+            **_grade_rates(judged),
             first_token_ms=avg([r["answer_stats"].get("first_token_ms") for r in judged]),
             total_ms=avg([r["answer_stats"].get("total_ms") for r in judged]),
             completion_tokens=avg([r["answer_stats"].get("completion_tokens") for r in judged]),
@@ -350,6 +383,9 @@ COLUMNS = [
     ("refine_rate", "补检率"),
     ("accuracy", "答案准确率"),
     ("avg_score", "平均分(0-2)"),
+    ("hallucination", "答错率"),
+    ("missing", "未答率"),
+    ("truthfulness", "CRAG得分"),
     ("citation_hit", "引用命中"),
     ("retrieve_ms", "检索ms"),
     ("rerank_ms", "重排ms"),
@@ -437,7 +473,9 @@ def render_details(rows: list[dict]) -> list[str]:
         out += [
             f"### {i}. {mark} {r['id']}（{r['category']}）",
             "",
-            f"- **得分**：{j.get('score', '-')}" + (f"（投票 {votes}）" if votes else ""),
+            f"- **得分**：{j.get('score', '-')}"
+            + (f" {GRADE_LABEL.get(j['grade'], j['grade'])}" if j.get("grade") else "")
+            + (f"（投票 {votes}）" if votes else ""),
             f"- **检索**：标准页 {Path(str(gold.get('file', ''))).stem[:30]} 第 {gold_pages} 页，"
             f"命中排名 {r.get('rank') or '未命中'}"
             + (f"（±1 页：{r.get('rank_tol1')}）" if r.get("rank_tol1") else "")
@@ -478,9 +516,9 @@ def render_group_table(results: list[dict]) -> list[str]:
     return lines
 
 
-JUDGE_VERSION = (
-    4  # 2：三票取中位数，"无法回答"一律 0 分；3：拆要点逐条核对，按覆盖率给分；4：计算过程和分项不算要点
-)
+# 2：三票取中位数，"无法回答"一律 0 分；3：拆要点逐条核对；4：计算过程和分项不算要点；
+# 5：参照 SimpleQA / CRAG 的四分类（correct / partial / incorrect / missing），统计答错率和 CRAG 得分
+JUDGE_VERSION = 5
 
 
 def cmd_rejudge(args) -> None:
