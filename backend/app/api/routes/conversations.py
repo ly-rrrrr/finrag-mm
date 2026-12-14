@@ -72,7 +72,7 @@ async def ask(conv_id: int, body: AskRequest, db: DB, user: CurrentUser) -> Stre
     await _get_owned_conversation(db, conv_id, user)
 
     async def events():
-        async for event, data in answer_stream(conv_id, body.content.strip()):
+        async for event, data in answer_stream(conv_id, body.content.strip(), body.retrieval):
             yield _sse(event, data)
 
     return StreamingResponse(
@@ -86,5 +86,5 @@ async def ask(conv_id: int, body: AskRequest, db: DB, user: CurrentUser) -> Stre
 async def search(kb_id: int, body: SearchRequest, db: DB, user: CurrentUser) -> dict:
     """只检索不生成，用于调试召回效果和离线评测。"""
     await get_owned_kb(db, kb_id, user)
-    hits, stats = await retrieve(db, kb_id, body.query, body.top_n)
+    hits, stats = await retrieve(db, kb_id, body.query, body.top_n, mode=body.mode, rerank=body.rerank)
     return {"hits": [h.to_dict() for h in hits], "stats": stats}

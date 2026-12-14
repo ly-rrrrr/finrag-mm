@@ -12,6 +12,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.db.session import get_async_sessionmaker
 from app.models import Conversation, Message
+from app.schemas import RetrievalOptions
 from app.services import llm
 from app.services.retrieval import Hit, build_context, retrieve
 
@@ -64,8 +65,11 @@ async def _rewrite(question: str, history: list[Message]) -> str:
         return question
 
 
-async def answer_stream(conversation_id: int, question: str) -> AsyncIterator[tuple[str, dict]]:
+async def answer_stream(
+    conversation_id: int, question: str, options: RetrievalOptions | None = None
+) -> AsyncIterator[tuple[str, dict]]:
     settings = get_settings()
+    options = options or RetrievalOptions()
     t0 = time.perf_counter()
     async with get_async_sessionmaker()() as db:
         conv = await db.get(Conversation, conversation_id)
@@ -91,7 +95,9 @@ async def answer_stream(conversation_id: int, question: str) -> AsyncIterator[tu
             query = await _rewrite(question, history)
             if query != question:
                 stats["rewritten_query"] = query
-            hits, retrieve_stats = await retrieve(db, conv.kb_id, query)
+            hits, retrieve_stats = await retrieve(
+                db, conv.kb_id, query, options.top_n, mode=options.mode, rerank=options.rerank
+            )
             stats.update(retrieve_stats)
             hits = build_context(hits, settings.max_context_chars)
             logger.info(

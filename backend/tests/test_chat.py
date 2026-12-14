@@ -120,3 +120,24 @@ async def test_conversation_isolation_and_delete(auth_client, kb_with_doc):
     conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
     assert (await auth_client.delete(f"/api/conversations/{conv['id']}")).status_code == 204
     assert (await auth_client.get(f"/api/conversations/{conv['id']}/messages")).status_code == 404
+
+
+@pytest.mark.parametrize("mode", ["dense", "sparse", "hybrid"])
+async def test_search_modes_and_rerank_switch(auth_client, kb_with_doc, mode):
+    url = f"/api/knowledge-bases/{kb_with_doc}/search"
+    body = (
+        await auth_client.post(url, json={"query": "不良贷款率", "mode": mode, "rerank": False, "top_n": 3})
+    ).json()
+    assert body["stats"]["mode"] == mode and body["stats"]["rerank"] is False
+    assert 0 < len(body["hits"]) <= 3
+    assert "rerank_ms" in body["stats"]
+
+
+async def test_ask_accepts_retrieval_options(auth_client, kb_with_doc):
+    conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
+    resp = await auth_client.post(
+        f"/api/conversations/{conv['id']}/messages",
+        json={"content": "营业收入", "retrieval": {"mode": "sparse", "rerank": False}},
+    )
+    done = parse_sse(resp.text)[-1][1]
+    assert done["stats"]["mode"] == "sparse" and done["stats"]["rerank"] is False

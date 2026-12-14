@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     embedding_dim: int = 1024
     embedding_batch_size: int = 32
     rerank_model: str = "gte-rerank-v2"
+    judge_model: str = "gpt-4.1-mini"  # 评测裁判
 
     # —— 入库 ——
     # PDF 解析：auto = 按页路由（简单页 PyMuPDF4LLM，表格 / 扫描 / 多栏页 Docling）；fast = 全部 PyMuPDF4LLM；

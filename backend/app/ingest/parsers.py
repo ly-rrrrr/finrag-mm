@@ -342,8 +342,12 @@ PARSERS: dict[str, Callable[..., ParsedDocument]] = {
 }
 
 
-def parse_file(path: Path, file_type: str, progress: ProgressFn | None = None) -> ParsedDocument:
+def parse_file(
+    path: Path, file_type: str, progress: ProgressFn | None = None, pdf_mode: str | None = None
+) -> ParsedDocument:
     parser = PARSERS.get(file_type.lower())
     if parser is None:
         raise ValueError(f"不支持的文件类型: {file_type}")
+    if parser is parse_pdf:
+        return parse_pdf(path, progress, mode=pdf_mode)
     return parser(path, progress)

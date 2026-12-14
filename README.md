@@ -165,6 +165,7 @@ backend/
     ingest/         文档解析、父子块切分
     services/       模型客户端、稀疏向量、Qdrant 封装、检索、问答、文件存储
     worker/         Celery 应用、流水线框架与各入库阶段
+  evaluation/       评测集生成（prepare）与评测、对比报告（run）
   alembic/          数据库迁移
   tests/            API 与流水线测试
 frontend/
@@ -172,6 +173,39 @@ frontend/
   src/views         登录、知识库列表、知识库详情（上传 / 进度 / 统计）、问答页（流式 / 引用）
 docker-compose.yml
 ```
+
+## 评测
+
+20 道题：ViDoRe V3 金融子集 10 道英文题（美国银行 2024 年 10-K 全本 305 页）+ FinRAGBench-V 10 道中文题（10 份年报 / 研报，各取答案页前后 12 页）。题型覆盖表格计算、表格比较、图表抽取、图表计算和文本问答。
+
+评测全程走真实 API（入库 → 检索 → 流式问答），所以测到的就是前端用户看到的效果。
+
+```bash
+# 评测集放在 data/eval/finrag20/（questions.json + docs/*.pdf），由 evaluation/prepare.py 从原始数据集生成
+# 1. 入库：每种入库配置建一个知识库，只需做一次
+docker compose exec backend python -m evaluation.run ingest --kb eval-auto --parser auto
+docker compose exec backend python -m evaluation.run ingest --kb eval-fast --parser fast   # 不用 Docling 的对照组
+
+# 2. 评测：检索配置用参数切换，不用重新入库
+docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid-rerank
+docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid --no-rerank
+docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-dense --mode dense --no-rerank
+docker compose exec backend python -m evaluation.run run --kb eval-fast --tag fast-hybrid-rerank
+
+# 3. 汇总：生成 data/eval/results/compare.md
+docker compose exec backend python -m evaluation.run compare
+```
+
+| 指标 | 含义 |
+| --- | --- |
+| Hit@1 / 3 / 8 | 前 k 条检索结果中包含标准页（文件 + 页码）的题目比例 |
+| Hit@8±1 | 允许 1 页偏差（FinRAGBench 的页码来自截图编号，个别与 PDF 页码差 1） |
+| MRR | 首个命中结果排名倒数的平均 |
+| 答案准确率 / 平均分 | 裁判模型（`JUDGE_MODEL`）对照参考答案打 0 / 1 / 2 分，准确率为 2 分占比 |
+| 引用命中 | 回答附带的引用里是否包含标准页 |
+| 检索 / 重排 / 首字 / 总耗时 | 毫秒，取 20 题平均 |
+
+`--no-answer` 只测检索（不调用生成和裁判模型，几乎零成本）；`--limit 3` 先跑 3 题试通流程。
 
 ## 路线图
 

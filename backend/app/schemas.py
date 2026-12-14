@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -87,10 +88,18 @@ class MessageOut(ORMModel):
     created_at: datetime
 
 
+class RetrievalOptions(BaseModel):
+    """检索策略，默认即线上配置；评测时用于消融对比。"""
+
+    mode: Literal["hybrid", "dense", "sparse"] = "hybrid"
+    rerank: bool = True
+    top_n: int | None = Field(default=None, ge=1, le=50)
+
+
 class AskRequest(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
+    retrieval: RetrievalOptions = Field(default_factory=RetrievalOptions)
 
 
-class SearchRequest(BaseModel):
+class SearchRequest(RetrievalOptions):
     query: str = Field(min_length=1, max_length=2000)
-    top_n: int | None = Field(default=None, ge=1, le=50)

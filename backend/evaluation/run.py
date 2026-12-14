@@ -1,0 +1,421 @@
+"""20 题评测：通过真实 API 入库与问答，计算检索命中率并用大模型裁判打分。
+
+在后端容器里运行（容器已挂载 ./data/eval 到 /data/eval）：
+
+    # 1. 入库（每种入库配置一个知识库，只需做一次）
+    docker compose exec backend python -m evaluation.run ingest --kb eval-auto --parser auto
+    # 2. 评测（检索配置可切换，不用重新入库）
+    docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid-rerank
+    docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-dense --mode dense --no-rerank
+    # 3. 汇总所有结果
+    docker compose exec backend python -m evaluation.run compare
+
+指标：
+- Hit@k：前 k 条检索结果中有标准页（文件名 + 页码都对）的题目比例；Hit@8±1 允许 1 页偏差
+  （FinRAGBench 的页码来自截图编号，与 PDF 页码可能差 1 页）
+- MRR：第一条命中结果排名的倒数的平均
+- 答案准确率：裁判模型判 2 分（完全正确）的比例；平均分为 0–2 分
+"""
+
+import argparse
+import json
+import re
+import statistics
+import time
+from datetime import datetime
+from pathlib import Path
+
+import httpx
+
+from app.core.config import get_settings
+
+DATA = Path("/data/eval/finrag20")
+RESULTS = Path("/data/eval/results")
+API = "http://localhost:8000/api"
+
+JUDGE_PROMPT = """你是严格的问答评测员。请根据【参考答案】判断【模型回答】是否正确回答了【问题】。
+评分标准：
+- 2 分：关键事实和数值与参考答案一致（允许四舍五入、等价的单位换算和表述差异；额外的正确信息不扣分）
+- 1 分：部分正确（遗漏要点，或数值有小偏差）
+- 0 分：错误、答非所问，或回答"资料中没有找到"
+只输出 JSON：{{"score": 0 或 1 或 2, "reason": "一句话理由"}}
+
+【问题】{question}
+【参考答案】{reference}
+【模型回答】{answer}"""
+
+
+def client() -> httpx.Client:
+    s = get_settings()
+    c = httpx.Client(base_url=API, timeout=300, trust_env=False)
+    token = c.post("/auth/login", data={"username": s.admin_username, "password": s.admin_password})
+    token.raise_for_status()
+    c.headers["Authorization"] = f"Bearer {token.json()['access_token']}"
+    return c
+
+
+def find_kb(c: httpx.Client, name: str) -> dict | None:
+    return next((kb for kb in c.get("/knowledge-bases").json() if kb["name"] == name), None)
+
+
+def load_questions(data: Path) -> list[dict]:
+    return json.loads((data / "questions.json").read_text(encoding="utf-8"))
+
+
+# —— 入库 ——
+
+
+def cmd_ingest(args) -> None:
+    c = client()
+    kb = find_kb(c, args.kb)
+    config = {"pdf_parser": args.parser, "vlm_enabled": not args.no_vlm}
+    if kb is None:
+        kb = c.post(
+            "/knowledge-bases", json={"name": args.kb, "description": "评测知识库", "config": config}
+        ).json()
+        print(f"新建知识库 {args.kb}（id={kb['id']}，配置 {config}）")
+    existing = {d["filename"]: d for d in c.get(f"/knowledge-bases/{kb['id']}/documents").json()}
+    for pdf in sorted((args.data / "docs").glob("*.pdf")):
+        if pdf.name in existing:
+            continue
+        with pdf.open("rb") as fh:
+            resp = c.post(
+                f"/knowledge-bases/{kb['id']}/documents", files={"file": (pdf.name, fh, "application/pdf")}
+            )
+        resp.raise_for_status()
+        print(f"已上传 {pdf.name}")
+
+    t0 = time.time()
+    while True:
+        docs = c.get(f"/knowledge-bases/{kb['id']}/documents").json()
+        active = [d for d in docs if d["latest_job"] and d["latest_job"]["status"] in ("queued", "running")]
+        done = len(docs) - len(active)
+        print(f"\r入库进度 {done}/{len(docs)}，已等待 {time.time() - t0:.0f}s", end="", flush=True)
+        if not active:
+            break
+        time.sleep(5)
+    print()
+
+    summary = {"kb": args.kb, "config": config, "documents": []}
+    for d in docs:
+        job = d["latest_job"] or {}
+        stats = job.get("stats", {})
+        summary["documents"].append(
+            {"file": d["filename"], "status": d["status"], "chunks": d["chunk_count"], **stats}
+        )
+        flag = "" if d["status"] == "completed" else f"  ← {job.get('message')}"
+        print(f"  {d['status']:10s} {d['filename'][:40]:40s} 子块 {d['chunk_count']}{flag}")
+    totals = _ingest_totals(summary["documents"])
+    summary["totals"] = totals
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    (RESULTS / f"ingest_{args.kb}.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print("合计：" + "，".join(f"{k} {v}" for k, v in totals.items()))
+
+
+def _ingest_totals(docs: list[dict]) -> dict:
+    def total(key: str) -> float:
+        return round(sum(d.get(key) or 0 for d in docs if isinstance(d.get(key), int | float)), 1)
+
+    return {
+        "pages": total("pages"),
+        "pages_docling": total("pages_docling"),
+        "vlm_calls": total("vlm_calls"),
+        "child_chunks": total("child_chunks"),
+        "parse_sec": total("parse_sec"),
+        "caption_sec": total("caption_sec"),
+        "embed_sec": total("embed_sec"),
+        "total_sec": round(
+            sum(
+                total(k)
+                for k in ("validate_sec", "parse_sec", "caption_sec", "chunk_sec", "embed_sec", "index_sec")
+            ),
+            1,
+        ),
+    }
+
+
+# —— 评测 ——
+
+
+def first_hit_rank(hits: list[dict], item: dict, tolerance: int = 0) -> int | None:
+    for rank, h in enumerate(hits, start=1):
+        if h["filename"] != item["file"] or h["page_start"] is None:
+            continue
+        lo, hi = h["page_start"] - tolerance, (h["page_end"] or h["page_start"]) + tolerance
+        if any(lo <= g <= hi for g in item["gold_pages"]):
+            return rank
+    return None
+
+
+def parse_sse(text: str) -> list[tuple[str, dict]]:
+    events = []
+    for block in text.strip().split("\n\n"):
+        fields = dict(line.split(": ", 1) for line in block.splitlines() if ": " in line)
+        if "event" in fields:
+            events.append((fields["event"], json.loads(fields.get("data", "{}"))))
+    return events
+
+
+def judge(question: str, reference: str, answer: str) -> dict:
+    from app.services import llm
+
+    resp = llm.sync_client().chat.completions.create(
+        model=get_settings().judge_model,
+        messages=[
+            {
+                "role": "user",
+                "content": JUDGE_PROMPT.format(question=question, reference=reference, answer=answer),
+            }
+        ],
+        temperature=0,
+        max_tokens=300,
+    )
+    text = resp.choices[0].message.content or ""
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        data = json.loads(m.group(0)) if m else {}
+        return {"score": int(data.get("score", 0)), "reason": str(data.get("reason", ""))[:200]}
+    except (ValueError, TypeError):
+        return {"score": 0, "reason": f"裁判输出无法解析：{text[:100]}"}
+
+
+def cmd_run(args) -> None:
+    c = client()
+    kb = find_kb(c, args.kb)
+    if kb is None:
+        raise SystemExit(f"知识库 {args.kb} 不存在，请先运行 ingest")
+    items = load_questions(args.data)
+    if args.limit:
+        items = items[: args.limit]
+    options = {"mode": args.mode, "rerank": not args.no_rerank, "top_n": args.top_n}
+    rows = []
+    for i, item in enumerate(items, start=1):
+        search = c.post(
+            f"/knowledge-bases/{kb['id']}/search", json={"query": item["question"], **options}
+        ).json()
+        hits = search["hits"]
+        row = {
+            "id": item["id"],
+            "lang": item["lang"],
+            "category": item["category"],
+            "question": item["question"],
+            "reference": item["answer"],
+            "gold": {"file": item["file"], "pages": item["gold_pages"]},
+            "rank": first_hit_rank(hits, item),
+            "rank_tol1": first_hit_rank(hits, item, tolerance=1),
+            "retrieved": [
+                {"file": h["filename"], "pages": [h["page_start"], h["page_end"]], "score": h["score"]}
+                for h in hits
+            ],
+            "search_stats": search["stats"],
+        }
+        if not args.no_answer:
+            conv = c.post(
+                f"/knowledge-bases/{kb['id']}/conversations", json={"title": f"[评测] {item['id']}"}
+            ).json()
+            resp = c.post(
+                f"/conversations/{conv['id']}/messages",
+                json={"content": item["question"], "retrieval": options},
+            )
+            events = parse_sse(resp.text)
+            answer = "".join(d["text"] for e, d in events if e == "delta")
+            done = next((d for e, d in events if e == "done"), {})
+            citations = next((d["citations"] for e, d in events if e == "citations"), [])
+            row.update(
+                answer=answer,
+                answer_stats=done.get("stats", {}),
+                citation_hit=first_hit_rank(citations, item, tolerance=1) is not None,
+                judge=judge(item["question"], item["answer"], answer),
+            )
+            c.delete(f"/conversations/{conv['id']}")
+        rows.append(row)
+        score = row.get("judge", {}).get("score", "-")
+        print(f"[{i:2d}/{len(items)}] {item['id'][:28]:28s} 命中排名 {row['rank'] or '-':>2}  得分 {score}")
+
+    result = {
+        "tag": args.tag,
+        "kb": args.kb,
+        "kb_config": kb.get("config", {}),
+        "options": options,
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "summary": summarize(rows),
+        "by_lang": {lang: summarize([r for r in rows if r["lang"] == lang]) for lang in ("en", "zh")},
+        "rows": rows,
+    }
+    ingest = RESULTS / f"ingest_{args.kb}.json"
+    if ingest.exists():
+        result["ingest"] = json.loads(ingest.read_text(encoding="utf-8"))["totals"]
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    stem = f"{datetime.now():%Y%m%d-%H%M}_{args.tag}"
+    (RESULTS / f"{stem}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    (RESULTS / f"{stem}.md").write_text(render_report(result), encoding="utf-8")
+    print(f"\n报告：{RESULTS / (stem + '.md')}")
+    print(render_summary_table([result]))
+
+
+def summarize(rows: list[dict]) -> dict:
+    if not rows:
+        return {}
+    n = len(rows)
+
+    def hit(k: int, key: str = "rank") -> float:
+        return round(sum(1 for r in rows if r[key] and r[key] <= k) / n, 3)
+
+    def avg(values: list) -> float | None:
+        values = [v for v in values if isinstance(v, int | float)]
+        return round(statistics.mean(values)) if values else None
+
+    out = {
+        "n": n,
+        "hit@1": hit(1),
+        "hit@3": hit(3),
+        "hit@8": hit(8),
+        "hit@8±1": hit(8, "rank_tol1"),
+        "mrr": round(sum(1 / r["rank"] for r in rows if r["rank"]) / n, 3),
+        "retrieve_ms": avg([r["search_stats"].get("retrieve_ms") for r in rows]),
+        "rerank_ms": avg([r["search_stats"].get("rerank_ms") for r in rows]),
+    }
+    judged = [r for r in rows if "judge" in r]
+    if judged:
+        out.update(
+            accuracy=round(sum(r["judge"]["score"] == 2 for r in judged) / len(judged), 3),
+            avg_score=round(statistics.mean(r["judge"]["score"] for r in judged), 2),
+            citation_hit=round(sum(r["citation_hit"] for r in judged) / len(judged), 3),
+            first_token_ms=avg([r["answer_stats"].get("first_token_ms") for r in judged]),
+            total_ms=avg([r["answer_stats"].get("total_ms") for r in judged]),
+            completion_tokens=avg([r["answer_stats"].get("completion_tokens") for r in judged]),
+        )
+    return out
+
+
+COLUMNS = [
+    ("hit@1", "Hit@1"),
+    ("hit@3", "Hit@3"),
+    ("hit@8", "Hit@8"),
+    ("hit@8±1", "Hit@8±1"),
+    ("mrr", "MRR"),
+    ("accuracy", "答案准确率"),
+    ("avg_score", "平均分(0-2)"),
+    ("citation_hit", "引用命中"),
+    ("retrieve_ms", "检索ms"),
+    ("rerank_ms", "重排ms"),
+    ("first_token_ms", "首字ms"),
+    ("total_ms", "总耗时ms"),
+]
+
+
+def _fmt(v) -> str:
+    if v is None:
+        return "-"
+    if isinstance(v, float) and 0 <= v <= 1:
+        return f"{v:.0%}"
+    return str(v)
+
+
+def render_summary_table(results: list[dict]) -> str:
+    head = "| 配置 | " + " | ".join(label for _, label in COLUMNS) + " |"
+    sep = "|" + "---|" * (len(COLUMNS) + 1)
+    lines = [head, sep]
+    for r in results:
+        s = r["summary"]
+        cells = []
+        for key, _ in COLUMNS:
+            v = s.get(key)
+            cells.append(f"{v:.2f}" if key in ("mrr", "avg_score") and v is not None else _fmt(v))
+        lines.append(f"| {r['tag']} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def render_report(result: dict) -> str:
+    lines = [
+        f"# 评测报告：{result['tag']}",
+        "",
+        f"- 时间：{result['time']}",
+        f"- 知识库：{result['kb']}（入库配置 {result['kb_config']}）",
+        f"- 检索配置：{result['options']}",
+    ]
+    if ing := result.get("ingest"):
+        lines.append(
+            f"- 入库：{ing['pages']:.0f} 页（Docling {ing['pages_docling']:.0f} 页），VLM 调用 {ing['vlm_calls']:.0f} 次，"
+            f"子块 {ing['child_chunks']:.0f}，累计耗时 {ing['total_sec']}s"
+        )
+    lines += ["", "## 总体", "", render_summary_table([result]), "", "## 分语言", ""]
+    lines.append(
+        render_summary_table(
+            [{"tag": f"{lang}（{s.get('n', 0)} 题）", "summary": s} for lang, s in result["by_lang"].items()]
+        )
+    )
+    lines += ["", "## 逐题", "", "| 题目 | 类别 | 命中排名 | 得分 | 裁判理由 |", "|---|---|---|---|---|"]
+    for r in result["rows"]:
+        j = r.get("judge", {})
+        q = r["question"].replace("|", "/")[:60]
+        reason = j.get("reason", "").replace("|", "/")
+        lines.append(f"| {q} | {r['category']} | {r['rank'] or '-'} | {j.get('score', '-')} | {reason} |")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_compare(args) -> None:
+    results = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in sorted(RESULTS.glob("*.json"))
+        if not p.name.startswith("ingest_")
+    ]
+    if not results:
+        raise SystemExit("还没有评测结果")
+    latest: dict[str, dict] = {}
+    for r in results:
+        latest[r["tag"]] = r  # 同一配置只保留最近一次
+    table = render_summary_table(list(latest.values()))
+    lines = ["# 评测对比", "", table, ""]
+    ingests = sorted(RESULTS.glob("ingest_*.json"))
+    if ingests:
+        lines += [
+            "## 入库开销",
+            "",
+            "| 知识库 | 页数 | Docling 页 | VLM 调用 | 子块 | 解析s | 图片描述s | 向量化s | 合计s |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+        for p in ingests:
+            t = json.loads(p.read_text(encoding="utf-8"))
+            x = t["totals"]
+            lines.append(
+                f"| {t['kb']} | {x['pages']:.0f} | {x['pages_docling']:.0f} | {x['vlm_calls']:.0f} | {x['child_chunks']:.0f} | "
+                f"{x['parse_sec']} | {x['caption_sec']} | {x['embed_sec']} | {x['total_sec']} |"
+            )
+    (RESULTS / "compare.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    print(f"\n已写入 {RESULTS / 'compare.md'}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="FinRAG-MM 20 题评测")
+    ap.add_argument("--data", type=Path, default=DATA)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("ingest", help="把评测文档上传到指定知识库并等待入库完成")
+    p.add_argument("--kb", required=True)
+    p.add_argument("--parser", choices=["auto", "fast", "docling"], default="auto")
+    p.add_argument("--no-vlm", action="store_true")
+    p.set_defaults(func=cmd_ingest)
+
+    p = sub.add_parser("run", help="检索 + 问答 + 裁判打分")
+    p.add_argument("--kb", required=True)
+    p.add_argument("--tag", required=True)
+    p.add_argument("--mode", choices=["hybrid", "dense", "sparse"], default="hybrid")
+    p.add_argument("--no-rerank", action="store_true")
+    p.add_argument("--top-n", type=int, default=8)
+    p.add_argument("--no-answer", action="store_true", help="只评检索，不生成答案（零生成成本）")
+    p.add_argument("--limit", type=int)
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("compare", help="汇总所有评测结果")
+    p.set_defaults(func=cmd_compare)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

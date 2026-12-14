@@ -35,19 +35,26 @@ class Hit:
 
 
 async def retrieve(
-    db: AsyncSession, kb_id: int, query: str, top_n: int | None = None
+    db: AsyncSession,
+    kb_id: int,
+    query: str,
+    top_n: int | None = None,
+    mode: str = "hybrid",
+    rerank: bool = True,
 ) -> tuple[list[Hit], dict]:
+    """mode: hybrid（稠密 + 稀疏 RRF）| dense | sparse；rerank=False 时直接取融合排序的前 top_n（消融实验用）。"""
     settings = get_settings()
     top_n = top_n or settings.rerank_top_n
-    stats: dict = {}
+    stats: dict = {"mode": mode, "rerank": rerank}
 
     t0 = time.perf_counter()
-    dense = await llm.aembed_query(query)
+    dense = await llm.aembed_query(query) if mode != "sparse" else None
+    sparse_vec = sparse.query_vector(query) if mode != "dense" else ([], [])
     points = await run_in_threadpool(
         vector_store.hybrid_search,
         kb_id,
         dense,
-        sparse.query_vector(query),
+        sparse_vec,
         settings.retrieve_candidates,
         settings.retrieve_candidates,
     )
@@ -63,15 +70,18 @@ async def retrieve(
     ordered = [(by_id[i][0], by_id[i][1], p.score) for i, p in zip(ids, points, strict=True) if i in by_id]
 
     t1 = time.perf_counter()
-    try:
-        ranked = await llm.arerank(
-            query, [embedding_text(c.heading or "", c.content) for c, _, _ in ordered], top_n=top_n
-        )
-        selected = [(ordered[i], score) for i, score in ranked]
-    except Exception as exc:  # noqa: BLE001 - Rerank 不可用时退化为 RRF 排序，问答不中断
-        logger.warning(f"Rerank 失败，使用 RRF 排序: {exc}")
-        stats["rerank_error"] = str(exc)[:200]
+    if not rerank:
         selected = [(item, item[2]) for item in ordered[:top_n]]
+    else:
+        try:
+            ranked = await llm.arerank(
+                query, [embedding_text(c.heading or "", c.content) for c, _, _ in ordered], top_n=top_n
+            )
+            selected = [(ordered[i], score) for i, score in ranked]
+        except Exception as exc:  # noqa: BLE001 - Rerank 不可用时退化为 RRF 排序，问答不中断
+            logger.warning(f"Rerank 失败，使用 RRF 排序: {exc}")
+            stats["rerank_error"] = str(exc)[:200]
+            selected = [(item, item[2]) for item in ordered[:top_n]]
     stats["rerank_ms"] = round((time.perf_counter() - t1) * 1000)
 
     parent_ids = {c.parent_id for (c, _, _), _ in selected if c.parent_id}

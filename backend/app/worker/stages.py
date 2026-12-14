@@ -17,9 +17,19 @@ from app.services import llm, sparse, vector_store
 from app.worker.pipeline import IngestContext, Stage, validate_file
 
 
+def kb_option(ctx: IngestContext, key: str, default):
+    """知识库级配置优先于全局配置，便于在同一套服务上对比不同入库策略（评测用）。"""
+    config = ctx.document.knowledge_base.config or {}
+    return config.get(key, default)
+
+
 def parse_stage(ctx: IngestContext) -> None:
     doc = ctx.document
-    parsed = parse_file(Path(doc.storage_path), doc.file_type, progress=lambda f: ctx.report(f, "解析文档"))
+    mode = kb_option(ctx, "pdf_parser", get_settings().pdf_parser)
+    parsed = parse_file(
+        Path(doc.storage_path), doc.file_type, progress=lambda f: ctx.report(f, "解析文档"), pdf_mode=mode
+    )
+    ctx.stats["pdf_parser"] = mode if doc.file_type == "pdf" else None
     ctx.data["parsed"] = parsed
     doc.page_count = parsed.page_count
     ctx.stats.update(
@@ -90,7 +100,7 @@ def caption_stage(ctx: IngestContext) -> None:
     ctx.stats.update(images_unique=len(by_sha), images_cached=len(by_sha) - len(todo))
 
     captions = dict(cached)
-    if todo and not (settings.vlm_enabled and settings.llm_api_key):
+    if todo and not (kb_option(ctx, "vlm_enabled", settings.vlm_enabled) and settings.llm_api_key):
         ctx.stats["vlm_skipped"] = "未启用 VLM 或未配置 API Key"
         todo = []
 

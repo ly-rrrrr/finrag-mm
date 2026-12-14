@@ -169,3 +169,15 @@ def test_ingest_without_vlm_still_indexes_text(tmp_path, fake_llm, monkeypatch, 
         assert run_pipeline(s, job_id, INGEST_STAGES) == JobStatus.succeeded
         assert "vlm_skipped" in s.get(IngestJob, job_id).stats
     assert fake_llm.caption_calls == 0
+
+
+def test_kb_config_overrides_parser_and_vlm(tmp_path, fake_llm):
+    job_id, kb_id = _make_job(make_report_pdf(tmp_path / "a.pdf"))
+    with get_sync_sessionmaker()() as s:
+        s.get(KnowledgeBase, kb_id).config = {"pdf_parser": "fast", "vlm_enabled": False}
+        s.commit()
+        assert run_pipeline(s, job_id, INGEST_STAGES) == JobStatus.succeeded
+        stats = s.get(IngestJob, job_id).stats
+    assert stats["pdf_parser"] == "fast"
+    assert "docling_unavailable" not in stats  # fast 模式不会尝试 Docling
+    assert fake_llm.caption_calls == 0

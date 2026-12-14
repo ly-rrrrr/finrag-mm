@@ -104,29 +104,39 @@ def upsert_chunks(
 
 def hybrid_search(
     kb_id: int,
-    dense: list[float],
+    dense: list[float] | None,
     sparse: tuple[list[int], list[float]],
     limit: int,
     candidates: int,
     client: QdrantClient | None = None,
 ) -> list[models.ScoredPoint]:
-    """稠密 + 稀疏两路召回，在 Qdrant 服务端用 RRF 融合排序。"""
+    """稠密 + 稀疏两路召回，在 Qdrant 服务端用 RRF 融合排序；只给一路时就是单路检索。"""
     client = client or get_client()
     name = collection_name(kb_id)
     if not client.collection_exists(name):
         return []
-    prefetch = [models.Prefetch(query=dense, using=DENSE, limit=candidates)]
+    prefetch = []
+    if dense is not None:
+        prefetch.append(models.Prefetch(query=dense, using=DENSE, limit=candidates))
     if sparse[0]:
         prefetch.append(
             models.Prefetch(
                 query=models.SparseVector(indices=sparse[0], values=sparse[1]), using=SPARSE, limit=candidates
             )
         )
-    resp = client.query_points(
-        collection_name=name,
-        prefetch=prefetch,
-        query=models.FusionQuery(fusion=models.Fusion.RRF),
-        limit=limit,
-        with_payload=True,
-    )
+    if not prefetch:
+        return []
+    if len(prefetch) == 1:
+        only = prefetch[0]
+        resp = client.query_points(
+            collection_name=name, query=only.query, using=only.using, limit=limit, with_payload=True
+        )
+    else:
+        resp = client.query_points(
+            collection_name=name,
+            prefetch=prefetch,
+            query=models.FusionQuery(fusion=models.Fusion.RRF),
+            limit=limit,
+            with_payload=True,
+        )
     return resp.points
