@@ -32,11 +32,12 @@ def parse_stage(ctx: IngestContext) -> None:
     ctx.stats["pdf_parser"] = mode if doc.file_type == "pdf" else None
     ctx.data["parsed"] = parsed
     doc.page_count = parsed.page_count
+    # 解析器自己的统计先放，通用统计后放：同名键以通用统计为准（不能用 **展开，重名会直接报错）
+    ctx.stats.update(parsed.stats)
     ctx.stats.update(
         pages=parsed.page_count,
         blocks=len(parsed.blocks),
         tables=sum(b.kind == "table" for b in parsed.blocks),
-        **parsed.stats,
     )
     route = ""
     if parsed.stats.get("pages_docling"):
@@ -51,6 +52,10 @@ def parse_stage(ctx: IngestContext) -> None:
             f"{labels.get(k, k)} {v}" for k, v in parsed.stats.get("route_reasons", {}).items()
         )
         route = f"（Docling {parsed.stats['pages_docling']} 页：{reasons}）"
+    elif parsed.stats.get("parser") == "mineru":
+        route = f"（MinerU {parsed.stats.get('mineru_sec', '?')} 秒）"
+    elif parsed.stats.get("mineru_error"):
+        route = "（MinerU 不可用，已改用快速解析）"
     elif parsed.stats.get("docling_unavailable"):
         route = f"（Docling 不可用：{parsed.stats['docling_unavailable']}）"
     pages = f"{parsed.page_count} 页{route}，" if parsed.page_count else ""

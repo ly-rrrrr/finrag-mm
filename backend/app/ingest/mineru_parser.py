@@ -169,7 +169,7 @@ def zip_to_blocks(data: bytes, stats: dict | None = None) -> tuple[list[Block], 
                     if table:
                         last_table = Block("table", table, page_no, caption=caption)
                         blocks.append(last_table)
-                        stats["tables"] = stats.get("tables", 0) + 1
+                        stats["mineru_tables"] = stats.get("mineru_tables", 0) + 1
                     elif image := read_image(b.get("image_source")):  # 表格结构没识别出来：当图片交给 VLM
                         w, h = _image_size(image)
                         blocks.append(
@@ -186,7 +186,7 @@ def zip_to_blocks(data: bytes, stats: dict | None = None) -> tuple[list[Block], 
                         blocks.append(
                             Block("image", "", page_no, image=_ref(image, w, h, b), caption=caption)
                         )
-                        stats["images"] = stats.get("images", 0) + 1
+                        stats["mineru_images"] = stats.get("mineru_images", 0) + 1
                     if text and not text.startswith("!["):  # MinerU 识别出的图表数据
                         body = _table_markdown(text)
                         blocks.append(

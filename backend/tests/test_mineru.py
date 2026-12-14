@@ -219,3 +219,37 @@ def test_document_title_in_embedding_text():
     assert title == "2021-03-23 苏州科达科技股份有限公司 603660 苏州科达 2020年 年度报告"
     assert embedding_text("第十节 > 外币", "内容", title).startswith(f"{title} > 第十节 > 外币\n")
     assert embedding_text("", "内容") == "内容"
+
+
+def test_full_pipeline_with_mineru_result(tmp_path, fake_llm, memory_qdrant, monkeypatch):
+    """MinerU 模式走完整入库流程：解析器统计与通用统计同名（tables）时不能冲突。"""
+    from sqlalchemy import select
+
+    from app.db.session import get_sync_sessionmaker
+    from app.ingest import mineru_parser
+    from app.models import Chunk, IngestJob, JobStatus
+    from app.worker.pipeline import run_pipeline
+    from app.worker.stages import INGEST_STAGES
+    from tests.samples import make_report_pdf
+    from tests.test_ingest import _make_job
+
+    def fake_mineru(path, progress=None, stats=None):
+        return mineru_parser.zip_to_blocks(_result_zip(), stats)
+
+    monkeypatch.setattr(mineru_parser, "parse_pdf_with_mineru", fake_mineru)
+    monkeypatch.setattr(get_settings(), "pdf_parser", "mineru")
+    job_id, _ = _make_job(make_report_pdf(tmp_path / "m.pdf"))
+    with get_sync_sessionmaker()() as s:
+        assert run_pipeline(s, job_id, INGEST_STAGES) == JobStatus.succeeded
+        job = s.get(IngestJob, job_id)
+        assert job.stats["parser"] == "mineru" and job.stats["tables"] == 1
+        assert "MinerU" in (job.message or "") or job.stats.get("mineru_tables") == 1
+        table = s.scalar(
+            select(Chunk).where(Chunk.document_id == job.document_id, Chunk.source_type == "table")
+        )
+        first_line = table.content.splitlines()[0]
+        assert "表 12 债券投资按评级分布" in first_line and "不含应计利息" in first_line
+        image = s.scalar(
+            select(Chunk).where(Chunk.document_id == job.document_id, Chunk.source_type == "image")
+        )
+        assert image.content.startswith("图 3 不良贷款率走势")

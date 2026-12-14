@@ -44,7 +44,7 @@ const STAT_LABEL: [string, string][] = [
   ['blocks', '内容块'],
   ['tables', '表格'],
   ['tables_continued', '跨页续表（已拼接）'],
-  ['images', 'MinerU 裁出的图片'],
+  ['mineru_images', 'MinerU 裁出的图表'],
   ['images_found', '图片出现次数'],
   ['images_repeated', '重复出现（跳过）'],
   ['vector_charts', '矢量图表（渲染成图）'],
