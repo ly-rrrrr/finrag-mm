@@ -253,3 +253,47 @@ def test_full_pipeline_with_mineru_result(tmp_path, fake_llm, memory_qdrant, mon
             select(Chunk).where(Chunk.document_id == job.document_id, Chunk.source_type == "image")
         )
         assert image.content.startswith("图 3 不良贷款率走势")
+
+
+def test_mineru_client_cancels_task_when_aborted(tmp_path, monkeypatch):
+    pdf = tmp_path / "a.pdf"
+    pdf.write_bytes(b"%PDF-1.4 test")
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path == "/v1/tasks":
+            return httpx.Response(
+                201,
+                json={
+                    "task_id": "t9",
+                    "status": "pending",
+                    "files": [{"file_name": "a.pdf", "status": "pending"}],
+                },
+            )
+        if request.url.path.endswith("/cancel"):
+            return httpx.Response(200, json={"task_id": "t9", "status": "canceled"})
+        return httpx.Response(
+            200,
+            json={
+                "task_id": "t9",
+                "status": "running",
+                "files": [{"file_name": "a.pdf", "status": "running"}],
+            },
+        )
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        mineru_client.httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw)
+    )
+    monkeypatch.setattr(mineru_client.time, "sleep", lambda _s: None)
+
+    class UserCancelled(Exception):
+        pass
+
+    def on_status(_s):
+        raise UserCancelled()
+
+    with pytest.raises(UserCancelled):
+        mineru_client.parse_to_zip(pdf, "http://mineru:8010", on_status=on_status)
+    assert calls[-1] == ("POST", "/v1/tasks/t9/cancel")

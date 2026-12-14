@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import time
 from pathlib import Path
@@ -43,6 +44,37 @@ def _check(resp: httpx.Response) -> dict:
     return data
 
 
+def _cancel(cli: httpx.Client, task_url: str, headers: dict) -> None:
+    with contextlib.suppress(Exception):  # 尽力而为
+        cli.post(f"{task_url}/cancel", headers=headers, timeout=10)
+
+
+def _wait(cli, task, task_url, path, size, base, headers, timeout, on_status) -> dict:
+    """按需上传文件并轮询到任务结束。"""
+    uploaded = False
+    deadline = time.monotonic() + timeout
+    while True:
+        file = task["files"][0]
+        if not uploaded and file.get("status") == "waiting-file" and file.get("upload"):
+            link = file["upload"]
+            url = urljoin(base + "/", link["url"])
+            put_headers = {**link.get("headers", {}), "content-length": str(size)}
+            if url.startswith(base):
+                put_headers.update(headers)
+            resp = cli.put(url, content=path.read_bytes(), headers=put_headers)
+            if resp.status_code >= 400:
+                raise MinerUError(f"上传失败 HTTP {resp.status_code}: {resp.text[:300]}")
+            uploaded = True
+        if task["status"] in TERMINAL:
+            return task
+        if time.monotonic() > deadline:
+            raise MinerUError(f"MinerU 解析超时（{timeout:.0f}s）")
+        time.sleep(1.0)
+        task = _check(cli.get(task_url, headers=headers))
+        if on_status:
+            on_status(task["status"])
+
+
 def parse_to_zip(
     path: str | Path,
     api_url: str,
@@ -68,29 +100,13 @@ def parse_to_zip(
     with httpx.Client(timeout=httpx.Timeout(120, connect=15), trust_env=False) as cli:
         task = _check(cli.post(f"{base}/v1/tasks", json=payload, headers=headers))
         task_url = f"{base}/v1/tasks/{quote(task['task_id'], safe='')}"
-        uploaded = False
-        deadline = time.monotonic() + timeout
-        while True:
-            file = task["files"][0]
-            if not uploaded and file.get("status") == "waiting-file" and file.get("upload"):
-                link = file["upload"]
-                url = urljoin(base + "/", link["url"])
-                put_headers = {**link.get("headers", {}), "content-length": str(item["bytes"])}
-                if url.startswith(base):
-                    put_headers.update(headers)
-                resp = cli.put(url, content=path.read_bytes(), headers=put_headers)
-                if resp.status_code >= 400:
-                    raise MinerUError(f"上传失败 HTTP {resp.status_code}: {resp.text[:300]}")
-                uploaded = True
-            if task["status"] in TERMINAL:
-                break
-            if time.monotonic() > deadline:
-                raise MinerUError(f"MinerU 解析超时（{timeout:.0f}s）")
-            time.sleep(1.0)
-            task = _check(cli.get(task_url, headers=headers))
-            if on_status:
-                on_status(task["status"])
-
+        try:
+            task = _wait(cli, task, task_url, path, item["bytes"], base, headers, timeout, on_status)
+        except BaseException:
+            # 用户取消入库、超时或 Worker 退出时，通知 MinerU 停掉这个任务，否则它会继续占着解析槽位，
+            # 后面的文档只能排队等它跑完
+            _cancel(cli, task_url, headers)
+            raise
         file = task["files"][0]
         if file.get("status") != "completed" or not file.get("result_url"):
             raise MinerUError(
