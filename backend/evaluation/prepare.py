@@ -112,18 +112,6 @@ def prepare_vidore(
     ]
 
 
-def _best_offset(pdf, page: int, text: str) -> int:
-    """FinRAGBench 的页码来自截图文件名，与 PDF 页码可能差 1，用答案中的数字核对。"""
-    nums = {n for n in _NUM.findall(text) if len(n) >= 2}
-    scores = {}
-    for off in (0, -1, 1):
-        p = page + off
-        if 1 <= p <= pdf.page_count:
-            page_text = pdf[p - 1].get_text()
-            scores[off] = sum(n in page_text for n in nums)
-    return max(scores, key=lambda o: (scores[o], o == 0)) if scores else 0
-
-
 def prepare_finrag(finrag_dir: Path, out_dir: Path, window: int, seed: int = 42) -> list[dict]:
     queries = json.loads((finrag_dir / "queries" / "queries_ch.json").read_text(encoding="utf-8"))
     qrels: dict[str, list[str]] = defaultdict(list)
@@ -159,8 +147,8 @@ def prepare_finrag(finrag_dir: Path, out_dir: Path, window: int, seed: int = 42)
 
         src = finrag_dir / "pdfs_for_QA_ch_first50" / f"{name}.pdf"
         pdf = pymupdf.open(src)
-        off = _best_offset(pdf, c["pages"][0], f"{c['q']['query']} {c['q']['answer']}")
-        gold = [p + off for p in c["pages"]]
+        # 截图文件名里的页码就是 PDF 的 1 起页码（逐页核对过），不要再按数字猜偏移
+        gold = c["pages"]
         lo, hi = max(1, min(gold) - window), min(pdf.page_count, max(gold) + window)
         excerpt = pymupdf.open()
         excerpt.insert_pdf(pdf, from_page=lo - 1, to_page=hi - 1)

@@ -107,3 +107,50 @@ def test_rejudge_rescores_saved_answers(monkeypatch, tmp_path):
     assert saved["judge_version"] == run.JUDGE_VERSION
     assert saved["summary"]["accuracy"] == 1.0
     assert (tmp_path / "20261214-0000_old.md").exists()
+
+
+def test_regold_fixes_finrag_pages_and_recomputes_ranks(tmp_path, monkeypatch):
+    from evaluation import run
+
+    data, results = tmp_path / "data", tmp_path / "results"
+    data.mkdir()
+    results.mkdir()
+    item = {
+        "id": "finrag-报告_16.png-2",
+        "lang": "zh",
+        "file": "报告.pdf",
+        "gold_pages": [13],
+        "source_pages": [15],
+        "excerpt": [3, 27],
+    }
+    (data / "questions.json").write_text(json.dumps([item], ensure_ascii=False), encoding="utf-8")
+    row = {
+        "id": item["id"],
+        "lang": "zh",
+        "category": "c",
+        "question": "q",
+        "reference": "r",
+        "gold": {"file": "报告.pdf", "pages": [13]},
+        "rank": 2,
+        "rank_tol1": 1,
+        "retrieved": [
+            {"file": "报告.pdf", "pages": [14, 14], "score": 0.8},
+            {"file": "报告.pdf", "pages": [13, 13], "score": 0.5},
+        ],
+        "search_stats": {},
+        "answer": "a",
+        "answer_stats": {},
+        "citation_hit": True,
+        "judge": {"score": 2, "reason": "", "votes": [2, 2, 2]},
+    }
+    result = {"tag": "t", "kb": "k", "kb_config": {}, "options": {}, "time": "", "judge_version": 2, "rows": [row]}
+    (results / "x.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(run, "RESULTS", results)
+
+    run.cmd_regold(type("A", (), {"data": data})())
+
+    fixed = json.loads((data / "questions.json").read_text(encoding="utf-8"))[0]
+    assert fixed["gold_pages"] == [14] and fixed["source_pages"] == [16]
+    saved = json.loads((results / "x.json").read_text(encoding="utf-8"))
+    assert saved["rows"][0]["rank"] == 1
+    assert saved["summary"]["hit@1"] == 1.0

@@ -484,6 +484,70 @@ def cmd_rejudge(args) -> None:
         )
 
 
+_PNG_PAGE = re.compile(r"_(\d+)\.png")
+
+
+def fix_gold_pages(items: list[dict]) -> int:
+    """按截图文件名重新计算 FinRAGBench 题的标准页（旧版 prepare 按数字猜偏移，有 2 题错了一页）。"""
+    changed = 0
+    for it in items:
+        m = _PNG_PAGE.search(it["id"])
+        if not it["id"].startswith("finrag-") or not m or not it.get("excerpt"):
+            continue
+        source = int(m.group(1))
+        gold = [source - it["excerpt"][0] + 1]
+        if it["gold_pages"] != gold:
+            it["gold_pages"], it["source_pages"] = gold, [source]
+            changed += 1
+    return changed
+
+
+def _stored_rank(row: dict, gold: dict, tolerance: int = 0) -> int | None:
+    hits = [
+        {
+            "filename": h["file"],
+            "page_start": (h.get("pages") or [None])[0],
+            "page_end": (h.get("pages") or [None])[-1],
+        }
+        for h in row.get("retrieved") or []
+        if isinstance(h, dict)
+    ]
+    return first_hit_rank(hits, gold, tolerance)
+
+
+def cmd_regold(args) -> None:
+    """修正标准页后，用已保存的检索结果重算命中率（不重新检索、生成和打分）。"""
+    path = args.data / "questions.json"
+    items = load_questions(args.data)
+    changed = fix_gold_pages(items)
+    if changed:
+        path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"questions.json：修正 {changed} 题的标准页")
+    by_id = {it["id"]: it for it in items}
+    for f in sorted(RESULTS.glob("*.json")):
+        if f.name.startswith(("ingest_", "route_audit")):
+            continue
+        result = json.loads(f.read_text(encoding="utf-8"))
+        moved = 0
+        for r in result["rows"]:
+            it = by_id.get(r["id"])
+            if not it or "retrieved" not in r:
+                continue
+            r["gold"] = {"file": it["file"], "pages": it["gold_pages"]}
+            rank, tol = _stored_rank(r, it), _stored_rank(r, it, tolerance=1)
+            moved += (rank, tol) != (r.get("rank"), r.get("rank_tol1"))
+            r["rank"], r["rank_tol1"] = rank, tol
+        if not moved:
+            continue
+        result["summary"] = summarize(result["rows"])
+        result["by_lang"] = {
+            lang: summarize([r for r in result["rows"] if r["lang"] == lang]) for lang in ("en", "zh")
+        }
+        f.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        f.with_suffix(".md").write_text(render_report(result), encoding="utf-8")
+        print(f"{result['tag']}：{moved} 题命中排名变化，Hit@1 {_fmt(result['summary'].get('hit@1'))}")
+
+
 def cmd_compare(args) -> None:
     results = [
         json.loads(p.read_text(encoding="utf-8"))
@@ -552,6 +616,10 @@ def main() -> None:
     p.add_argument("tags", nargs="*", help="只处理这些配置；不填则处理全部")
     p.add_argument("--force", action="store_true", help="已经是当前裁判版本的也重新打分")
     p.set_defaults(func=cmd_rejudge)
+
+    p = sub.add_parser("regold", help="修正 FinRAGBench 标准页并重算已有结果的命中率")
+    p.add_argument("--data", type=Path, default=DATA)
+    p.set_defaults(func=cmd_regold)
 
     p = sub.add_parser("compare", help="汇总所有评测结果")
     p.set_defaults(func=cmd_compare)
