@@ -847,7 +847,7 @@ def cmd_compare(args) -> None:
     print(f"\n已写入 {RESULTS / 'compare.md'}")
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="FinRAG-MM 20 题评测")
     ap.add_argument("--data", type=Path, default=DATA)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -867,6 +867,8 @@ def main() -> None:
     p.add_argument(
         "--candidates", type=int, default=None, help="精排前召回条数，默认用服务端 RETRIEVE_CANDIDATES(30)"
     )
+    p.add_argument("--rerank-model", default=None, help="精排模型，默认用服务端 RERANK_MODEL")
+    p.add_argument("--no-dedupe", action="store_true", help="精排后不按父块去重（消融对比用）")
     agentic = p.add_mutually_exclusive_group()
     agentic.add_argument(
         "--agentic", dest="agentic", action="store_const", const=True, help="打开自适应补检（消融对比用）"
@@ -897,8 +899,11 @@ def main() -> None:
 
     p = sub.add_parser("compare", help="汇总所有评测结果")
     p.set_defaults(func=cmd_compare)
+    return ap
 
-    args = ap.parse_args()
+
+def main() -> None:
+    args = build_parser().parse_args()
     args.func(args)
 
 

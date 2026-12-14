@@ -262,3 +262,25 @@ def test_faithfulness_counts_unsupported_statements(monkeypatch):
         {**base, "judge": {"score": 0}, "faithfulness": {"score": None}},
     ]
     assert run.summarize(rows)["faithfulness"] == 0.75
+
+
+def test_run_parser_accepts_every_option_cmd_run_reads():
+    from evaluation.run import build_parser
+
+    args = build_parser().parse_args(
+        [
+            "run",
+            "--kb",
+            "k",
+            "--tag",
+            "t",
+            "--rerank-model",
+            "qwen3-reranker-8b",
+            "--no-dedupe",
+            "--candidates",
+            "50",
+        ]
+    )
+    assert args.rerank_model == "qwen3-reranker-8b" and args.no_dedupe and args.candidates == 50
+    defaults = build_parser().parse_args(["run", "--kb", "k", "--tag", "t"])
+    assert defaults.rerank_model is None and not defaults.no_dedupe
