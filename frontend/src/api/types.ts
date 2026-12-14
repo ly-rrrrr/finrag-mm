@@ -88,3 +88,20 @@ export interface ChatStats {
   rewritten_query?: string
   [key: string]: unknown
 }
+
+export interface ChunkItem {
+  id: number
+  parent_id: number | null
+  level: 'parent' | 'child'
+  source_type: 'text' | 'table' | 'image'
+  heading: string | null
+  content: string
+  page_start: number | null
+  page_end: number | null
+}
+
+export interface ChunkPage {
+  total: number
+  counts: Record<string, number>
+  items: ChunkItem[]
+}

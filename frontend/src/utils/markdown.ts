@@ -11,3 +11,8 @@ export function renderAnswer(text: string, citationCount: number): string {
   )
   return DOMPurify.sanitize(withRefs, { ADD_ATTR: ['data-cite'] })
 }
+
+/** 渲染切片内容（表格切片是 Markdown 表格，图片切片是 VLM 转写的文字） */
+export function renderMarkdown(text: string): string {
+  return DOMPurify.sanitize(marked.parse(text, { async: false }) as string)
+}

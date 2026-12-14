@@ -112,3 +112,45 @@ async def test_download_source_file(auth_client, enqueued):
     assert resp.content == b"%PDF-1.4 source"
     assert resp.headers["content-type"] == "application/pdf"
     assert resp.headers["content-disposition"].startswith("inline")
+
+
+async def test_list_chunks_filters_and_parent(auth_client, enqueued):
+    from app.models import Chunk
+
+    kb_id = await _create_kb(auth_client)
+    doc = (await _upload(auth_client, kb_id)).json()
+    with get_sync_sessionmaker()() as s:
+        parent = Chunk(
+            document_id=doc["id"], level="parent", heading="第一节", content="父块全文", page_start=1
+        )
+        s.add(parent)
+        s.flush()
+        for i, kind in enumerate(["text", "table", "text", "image"]):
+            s.add(
+                Chunk(
+                    document_id=doc["id"],
+                    parent_id=parent.id,
+                    level="child",
+                    source_type=kind,
+                    heading="第一节",
+                    content=f"内容{i} 营业收入" if i == 2 else f"内容{i}",
+                    page_start=1,
+                )
+            )
+        s.commit()
+        parent_id = parent.id
+    data = (await auth_client.get(f"/api/documents/{doc['id']}/chunks")).json()
+    assert data["total"] == 4 and data["counts"] == {"text": 2, "table": 1, "image": 1}
+    assert [c["content"] for c in data["items"]][0] == "内容0"
+    tables = (
+        await auth_client.get(f"/api/documents/{doc['id']}/chunks", params={"source_type": "table"})
+    ).json()
+    assert tables["total"] == 1 and tables["items"][0]["source_type"] == "table"
+    found = (await auth_client.get(f"/api/documents/{doc['id']}/chunks", params={"q": "营业收入"})).json()
+    assert found["total"] == 1
+    paged = (
+        await auth_client.get(f"/api/documents/{doc['id']}/chunks", params={"size": 3, "page": 2})
+    ).json()
+    assert len(paged["items"]) == 1
+    parent = (await auth_client.get(f"/api/chunks/{parent_id}")).json()
+    assert parent["content"] == "父块全文" and parent["level"] == "parent"

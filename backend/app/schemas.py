@@ -104,3 +104,20 @@ class AskRequest(BaseModel):
 
 class SearchRequest(RetrievalOptions):
     query: str = Field(min_length=1, max_length=2000)
+
+
+class ChunkOut(ORMModel):
+    id: int
+    parent_id: int | None
+    level: str
+    source_type: str
+    heading: str | None
+    content: str
+    page_start: int | None
+    page_end: int | None
+
+
+class ChunkPage(BaseModel):
+    total: int
+    counts: dict[str, int]  # 各类型子块数量：text / table / image
+    items: list[ChunkOut]

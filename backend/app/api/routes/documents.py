@@ -1,18 +1,18 @@
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, UploadFile, status
+from fastapi import APIRouter, HTTPException, Query, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser, get_owned_kb
 from app.core.config import get_settings
-from app.models import Document, DocumentStatus, IngestJob, JobStatus, User, utcnow
-from app.schemas import DocumentOut, IngestJobOut
+from app.models import Chunk, Document, DocumentStatus, IngestJob, JobStatus, User, utcnow
+from app.schemas import ChunkOut, ChunkPage, DocumentOut, IngestJobOut
 from app.services import tasks_client, vector_store
 from app.services.storage import UploadTooLarge, save_upload
 
@@ -143,6 +143,45 @@ async def download_document(doc_id: int, db: DB, user: CurrentUser) -> FileRespo
         filename=doc.filename,
         content_disposition_type="inline" if inline else "attachment",
     )
+
+
+@router.get("/documents/{doc_id}/chunks", response_model=ChunkPage)
+async def list_chunks(
+    doc_id: int,
+    db: DB,
+    user: CurrentUser,
+    source_type: str | None = Query(None, pattern="^(text|table|image)$"),
+    q: str | None = Query(None, max_length=200),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=100),
+) -> ChunkPage:
+    """查看文档的切片（子块，即实际被检索的单元），按阅读顺序；可按类型筛选、按关键词搜索。"""
+    await _get_owned_doc(db, doc_id, user)
+    base = select(Chunk).where(Chunk.document_id == doc_id, Chunk.level == "child")
+    counts = dict(
+        (
+            await db.execute(
+                base.with_only_columns(Chunk.source_type, func.count()).group_by(Chunk.source_type)
+            )
+        ).all()
+    )
+    if source_type:
+        base = base.where(Chunk.source_type == source_type)
+    if q:
+        base = base.where(Chunk.content.contains(q) | Chunk.heading.contains(q))
+    total = await db.scalar(base.with_only_columns(func.count()))
+    rows = await db.scalars(base.order_by(Chunk.id).offset((page - 1) * size).limit(size))
+    return ChunkPage(total=total or 0, counts=counts, items=[ChunkOut.model_validate(c) for c in rows])
+
+
+@router.get("/chunks/{chunk_id}", response_model=ChunkOut)
+async def get_chunk(chunk_id: int, db: DB, user: CurrentUser) -> Chunk:
+    """单个切块（前端用它查看子块所属的父块，即回答时实际给大模型的上下文）。"""
+    chunk = await db.get(Chunk, chunk_id)
+    if chunk is None:
+        raise HTTPException(status_code=404, detail="切块不存在")
+    await _get_owned_doc(db, chunk.document_id, user)
+    return chunk
 
 
 @router.post("/documents/{doc_id}/reingest", response_model=DocumentOut)

@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { documentApi, jobApi, kbApi } from '@/api'
 import type { JobStatus, KbDocument, KnowledgeBase } from '@/api/types'
+import ChunkViewer from '@/components/ChunkViewer.vue'
 
 const props = defineProps<{ id: number }>()
 
@@ -11,6 +12,12 @@ const kb = ref<KnowledgeBase>()
 const docs = ref<KbDocument[]>([])
 const loading = ref(false)
 const uploadPercent = ref<number | null>(null)
+const chunkDoc = ref<KbDocument | null>(null)
+const chunkVisible = ref(false)
+function showChunks(doc: KbDocument) {
+  chunkDoc.value = doc
+  chunkVisible.value = true
+}
 
 const ACCEPT = '.pdf,.docx,.pptx,.xlsx,.md,.txt,.png,.jpg,.jpeg'
 const STAGE_LABEL: Record<string, string> = {
@@ -254,7 +261,14 @@ onBeforeUnmount(stopPolling)
         <span :title="timeTitle(row)">{{ elapsedText(row) }}</span>
       </template>
     </el-table-column>
-    <el-table-column prop="chunk_count" label="切块数" width="80" />
+    <el-table-column label="切块数" width="80">
+      <template #default="{ row }">
+        <el-link v-if="row.chunk_count" type="primary" :underline="false" title="查看切片" @click="showChunks(row)">
+          {{ row.chunk_count }}
+        </el-link>
+        <span v-else>0</span>
+      </template>
+    </el-table-column>
     <el-table-column label="统计" width="80">
       <template #default="{ row }">
         <el-popover v-if="row.latest_job && Object.keys(row.latest_job.stats).length" placement="left" :width="280">
@@ -267,18 +281,20 @@ onBeforeUnmount(stopPolling)
         </el-popover>
       </template>
     </el-table-column>
-    <el-table-column label="操作" width="170">
+    <el-table-column label="操作" width="210">
       <template #default="{ row }">
         <el-button v-if="isActive(row)" link type="warning" :disabled="row.latest_job.cancel_requested" @click="cancel(row)">
           取消
         </el-button>
         <template v-else>
+          <el-button v-if="row.chunk_count" link type="primary" @click="showChunks(row)">切片</el-button>
           <el-button link type="primary" @click="reingest(row)">重新入库</el-button>
           <el-button link type="danger" @click="remove(row)">删除</el-button>
         </template>
       </template>
     </el-table-column>
   </el-table>
+  <ChunkViewer v-model="chunkVisible" :doc="chunkDoc" />
 </template>
 
 <style scoped>

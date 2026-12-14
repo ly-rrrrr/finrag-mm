@@ -1,5 +1,15 @@
 import { http, TOKEN_KEY } from './http'
-import type { ChatMessage, Citation, Conversation, IngestJob, KbDocument, KnowledgeBase, User } from './types'
+import type {
+  ChatMessage,
+  ChunkItem,
+  ChunkPage,
+  Citation,
+  Conversation,
+  IngestJob,
+  KbDocument,
+  KnowledgeBase,
+  User,
+} from './types'
 
 export const authApi = {
   async login(username: string, password: string): Promise<string> {
@@ -48,6 +58,9 @@ export const documentApi = {
       throw err
     }
   },
+  chunks: (id: number, params: { source_type?: string; q?: string; page?: number; size?: number }) =>
+    http.get<ChunkPage>(`/documents/${id}/chunks`, { params }).then((r) => r.data),
+  chunk: (chunkId: number) => http.get<ChunkItem>(`/chunks/${chunkId}`).then((r) => r.data),
   reingest: (id: number) => http.post<KbDocument>(`/documents/${id}/reingest`).then((r) => r.data),
   remove: (id: number) => http.delete(`/documents/${id}`),
 }
