@@ -92,9 +92,13 @@ def caption_stage(ctx: IngestContext) -> None:
     by_sha: dict[str, list[int]] = {}
     for i in kept:
         by_sha.setdefault(parsed.blocks[i].image.sha256, []).append(i)
+    # 缓存键带上模型和提示词版本：换模型或改提示后旧描述自动失效（v2：关闭思考模式、放宽 max_tokens）
+    cache_key = f"{settings.vlm_model}#{llm.CAPTION_VERSION}"
     cached = {
         row.sha256: row.caption
-        for row in ctx.session.scalars(select(ImageCaption).where(ImageCaption.sha256.in_(list(by_sha))))
+        for row in ctx.session.scalars(
+            select(ImageCaption).where(ImageCaption.sha256.in_(list(by_sha)), ImageCaption.model == cache_key)
+        )
     }
     todo = [sha for sha in by_sha if sha not in cached]
     ctx.stats.update(images_unique=len(by_sha), images_cached=len(by_sha) - len(todo))
@@ -122,9 +126,7 @@ def caption_stage(ctx: IngestContext) -> None:
                     sha = futures[fut]
                     try:
                         captions[sha] = fut.result()
-                        ctx.session.merge(
-                            ImageCaption(sha256=sha, model=settings.vlm_model, caption=captions[sha])
-                        )
+                        ctx.session.merge(ImageCaption(sha256=sha, model=cache_key, caption=captions[sha]))
                     except Exception as exc:  # noqa: BLE001 - 单张图失败不影响整份文档
                         failed += 1
                         logger.warning(f"图片描述失败 {sha[:12]}: {exc}")

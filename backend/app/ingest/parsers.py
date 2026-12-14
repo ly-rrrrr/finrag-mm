@@ -1,7 +1,7 @@
 """文档解析：把各种格式统一成按阅读顺序排列的 Block 列表。
 
 PDF 用 PyMuPDF4LLM：本地 CPU 运行、无需下载模型，能识别标题层级（按字号）和表格（转 Markdown）。
-图片单独抽取，带上页面面积占比，供后续过滤小图。
+嵌入图片单独抽取，带上页面面积占比，供后续过滤小图；矢量绘制的图表按区域渲染成图片，一并交给 VLM。
 """
 
 import hashlib
@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from loguru import logger
+
+from app.core.config import get_settings
 
 
 @dataclass
@@ -135,7 +137,66 @@ def _fast_page_blocks(doc, index: int, seen_xrefs: set[int], stats: dict) -> lis
             area_ratio=round(area_ratio, 4),
         )
         blocks.append(Block("image", "", index + 1, image=image))
+    if get_settings().vector_charts_enabled:
+        for image in vector_chart_images(page):
+            stats["vector_charts"] = stats.get("vector_charts", 0) + 1
+            blocks.append(Block("image", "", index + 1, image=image))
     return blocks
+
+
+def _is_saturated(color) -> bool:
+    return bool(color) and max(color) - min(color) > 0.15
+
+
+def vector_chart_images(page, max_charts: int = 3) -> list[ImageRef]:
+    """找出页面上用矢量路径画的图表（研报里的柱状图、折线图、饼图大多不是嵌入图片），渲染成 PNG 交给 VLM。
+
+    PyMuPDF 的 cluster_drawings 把相邻的路径聚成区域；区域面积 ≥ 4% 且含彩色填充 / 曲线 / 斜线才算图表，
+    只有横竖细线的区域（表格框线、分隔线）不算。裁剪时四周外扩，把坐标轴标签和图例一起带上。
+    """
+    import pymupdf
+
+    settings = get_settings()
+    rect = page.rect
+    page_area = max(rect.width * rect.height, 1.0)
+    drawings = page.get_drawings()
+    if len(drawings) < 3:
+        return []
+    found: list[tuple[float, pymupdf.Rect]] = []
+    # 容差放宽到 20pt：柱状图的柱子之间常有空隙，默认 3pt 会被拆成一根根柱子
+    for cluster in page.cluster_drawings(drawings=drawings, x_tolerance=20, y_tolerance=20):
+        ratio = cluster.width * cluster.height / page_area
+        if ratio < settings.image_min_area_ratio:
+            continue
+        inside = [d for d in drawings if cluster.contains(d["rect"])]
+        items = [it for d in inside for it in d["items"]]
+        curves = sum(1 for it in items if it[0] == "c")
+        diagonal = sum(
+            1
+            for it in items
+            if it[0] == "l" and abs(it[1].x - it[2].x) > 1.5 and abs(it[1].y - it[2].y) > 1.5
+        )
+        colored = sum(1 for d in inside if _is_saturated(d.get("fill")))
+        if colored >= 3 or curves >= 10 or diagonal >= 10:
+            found.append((ratio, cluster))
+    images = []
+    for ratio, cluster in sorted(found, key=lambda x: -x[0])[:max_charts]:
+        pad_x, pad_y = cluster.width * 0.08 + 6, cluster.height * 0.12 + 6
+        clip = (
+            pymupdf.Rect(cluster.x0 - pad_x, cluster.y0 - pad_y, cluster.x1 + pad_x, cluster.y1 + pad_y)
+            & rect
+        )
+        pix = page.get_pixmap(clip=clip, dpi=144)
+        images.append(
+            ImageRef(
+                data=pix.tobytes("png"),
+                mime="image/png",
+                width=pix.width,
+                height=pix.height,
+                area_ratio=round(ratio, 4),
+            )
+        )
+    return images
 
 
 def parse_pdf(path: Path, progress: ProgressFn | None = None, mode: str | None = None) -> ParsedDocument:
@@ -143,7 +204,6 @@ def parse_pdf(path: Path, progress: ProgressFn | None = None, mode: str | None =
 
     import pymupdf
 
-    from app.core.config import get_settings
     from app.ingest import docling_parser
     from app.ingest.pdf_router import DOCLING, route_pages
 
@@ -153,7 +213,7 @@ def parse_pdf(path: Path, progress: ProgressFn | None = None, mode: str | None =
     page_count = doc.page_count
     stats: dict = {"images_found": 0, "images_repeated": 0}
 
-    routes = route_pages(doc, mode)
+    routes = route_pages(doc, mode, settings.docling_tables)
     docling_pages = [r.page for r in routes if r.engine == DOCLING]
     if docling_pages and (reason := docling_parser.unavailable_reason()):
         stats["docling_unavailable"] = reason

@@ -80,6 +80,7 @@ CAPTION_PROMPT = (
     "如果图片只是 logo、图标、装饰或没有可用信息，只回复：无信息"
 )
 NO_INFO = "无信息"
+CAPTION_VERSION = 2  # 改提示词或调用参数时加一，让旧的图片描述缓存失效
 
 
 def caption_image(image: bytes, mime: str = "image/png", context: str | None = None) -> str:
@@ -97,8 +98,9 @@ def caption_image(image: bytes, mime: str = "image/png", context: str | None = N
                 ],
             }
         ],
-        max_tokens=800,
+        max_tokens=1500,
         temperature=0.1,
+        extra_body=get_settings().vlm_extra_body or None,
     )
     text = (resp.choices[0].message.content or "").strip()
     return "" if text.startswith(NO_INFO) or len(text) < 8 else text

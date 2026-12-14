@@ -1,9 +1,11 @@
 """PDF 按页路由：先用几毫秒的启发式判断每页的版面复杂度，再决定交给哪个解析器。
 
-- 简单文字页 → PyMuPDF4LLM（每页 < 0.5 秒）
-- 表格页（有框线表格，或数字密集的无框线报表）、扫描页、多栏排版 → Docling（每页约 2 秒，版面与表格识别更准）
+- 简单文字页、规整表格页、多栏页 → PyMuPDF4LLM（每页 < 0.5 秒；版面模型能处理多栏阅读顺序，规整表格能直接转 Markdown）
+- 复杂表格页（合并单元格多）、无框线的数字报表、扫描页 → Docling（表格结构识别更准，CPU 上每页数秒）
 
-金融年报里大部分是纯文字页，按页分流能把慢的解析只花在真正需要的页上。
+第一版把所有带框线表格的页和多栏页都交给 Docling，20 题评测集 553 页里路由了 341 页，入库花了 2.3 小时；
+抽查发现多栏几乎都是"左标签右数字"的表格误判，大多数表格 PyMuPDF 也能正确切出行列。
+DOCLING_TABLES=all 可恢复旧策略做对比。
 """
 
 from dataclasses import dataclass, field
@@ -64,23 +66,41 @@ def _is_multi_column(page) -> bool:
     return bottom - top > page.rect.height * 0.2
 
 
-def classify_page(page) -> list[str]:
-    """返回需要走 Docling 的原因；空列表表示简单页。"""
-    reasons: list[str] = []
+def is_complex_table(table) -> bool:
+    """PyMuPDF 对合并单元格返回 None。合并单元格占比 ≥ 10%，或有两行以上含合并单元格（多层表头），
+    说明表格结构复杂，PyMuPDF 容易错列；单行合并（如表格标题行）不算。"""
+    rows = table.extract()
+    cells = [c for row in rows for c in row]
+    if not cells:
+        return False
+    merged_rows = sum(1 for row in rows if any(c is None for c in row))
+    return sum(c is None for c in cells) / len(cells) >= 0.1 or merged_rows >= 2
+
+
+def classify_page(page, tables: str = "complex") -> list[str]:
+    """返回需要走 Docling 的原因；空列表表示交给 PyMuPDF4LLM。
+
+    tables="complex"：只有合并单元格多、表头多层的表格才算复杂表格；"all"：有框线表格就走 Docling（第一版策略）。
+    """
     text = page.get_text("text")
     chars = sum(1 for c in text if not c.isspace())
     if chars < 30 and _image_coverage(page) > 0.6:
         return ["scanned"]
-    if _grid_lines(page) >= 6 and page.find_tables().tables:
-        reasons.append("table")
+    reasons: list[str] = []
+    found = page.find_tables().tables if _grid_lines(page) >= 6 else []
+    if found:
+        if tables == "all":
+            reasons.append("table")
+        elif any(is_complex_table(t) for t in found):
+            reasons.append("complex_table")
     elif chars > 200 and sum(c.isdigit() for c in text) / chars > 0.3:
-        reasons.append("numeric_table")  # 无框线的财务报表：数字占比高
-    if _is_multi_column(page):
+        reasons.append("numeric_table")  # 没有框线、PyMuPDF 切不出来的财务报表：数字占比高
+    if tables == "all" and _is_multi_column(page):
         reasons.append("multi_column")
     return reasons
 
 
-def route_pages(doc, mode: str = "auto") -> list[PageRoute]:
+def route_pages(doc, mode: str = "auto", tables: str = "complex") -> list[PageRoute]:
     routes = []
     for i, page in enumerate(doc, start=1):
         if mode == FAST:
@@ -88,6 +108,6 @@ def route_pages(doc, mode: str = "auto") -> list[PageRoute]:
         elif mode == DOCLING:
             routes.append(PageRoute(i, DOCLING, ["forced"]))
         else:
-            reasons = classify_page(page)
+            reasons = classify_page(page, tables)
             routes.append(PageRoute(i, DOCLING if reasons else FAST, reasons))
     return routes

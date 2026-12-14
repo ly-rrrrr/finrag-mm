@@ -124,6 +124,7 @@ def _ingest_totals(docs: list[dict]) -> dict:
         "pages": total("pages"),
         "pages_docling": total("pages_docling"),
         "vlm_calls": total("vlm_calls"),
+        "vector_charts": total("vector_charts"),
         "child_chunks": total("child_chunks"),
         "parse_sec": total("parse_sec"),
         "caption_sec": total("caption_sec"),

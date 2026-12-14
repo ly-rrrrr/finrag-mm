@@ -42,6 +42,7 @@ const STAT_LABEL: [string, string][] = [
   ['tables', '表格'],
   ['images_found', '图片出现次数'],
   ['images_repeated', '重复出现（跳过）'],
+  ['vector_charts', '矢量图表（渲染成图）'],
   ['images_total', '抽取的图片'],
   ['images_filtered', '过滤的小图'],
   ['images_unique', '去重后待描述'],
@@ -57,6 +58,7 @@ const STAT_LABEL: [string, string][] = [
 
 const REASON_LABEL: Record<string, string> = {
   table: '表格',
+  complex_table: '复杂表格',
   numeric_table: '数字报表',
   scanned: '扫描页',
   multi_column: '多栏',

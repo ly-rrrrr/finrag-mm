@@ -4,6 +4,7 @@ Docling 是可选依赖（Worker 镜像安装，体积较大），模型从本�
 """
 
 import io
+import os
 import tempfile
 from functools import lru_cache
 from pathlib import Path
@@ -29,18 +30,25 @@ def unavailable_reason() -> str | None:
 @lru_cache(maxsize=2)
 def _converter(ocr: bool):
     """模型加载要几秒，按是否 OCR 缓存两个转换器，同一 Worker 进程内复用。"""
+    from docling.datamodel.accelerator_options import AcceleratorOptions
     from docling.datamodel.base_models import InputFormat
-    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.datamodel.pipeline_options import PdfPipelineOptions, TableFormerMode, TableStructureOptions
     from docling.document_converter import DocumentConverter, PdfFormatOption
 
+    s = get_settings()
+    # 两个 Worker 进程同时跑 Docling 时各占一半核，避免线程超额订阅把每页拖到几十秒
+    threads = s.docling_num_threads or max(1, (os.cpu_count() or 4) // max(1, s.worker_concurrency))
+    mode = TableFormerMode.FAST if s.docling_table_mode == "fast" else TableFormerMode.ACCURATE
     options = PdfPipelineOptions(
-        artifacts_path=get_settings().docling_artifacts_path,
+        artifacts_path=s.docling_artifacts_path,
         do_ocr=ocr,
         do_table_structure=True,
+        table_structure_options=TableStructureOptions(mode=mode),
+        accelerator_options=AcceleratorOptions(num_threads=threads, device="cpu"),
         generate_picture_images=True,
         images_scale=2.0,
     )
-    logger.info(f"加载 Docling 转换器（OCR={'开' if ocr else '关'}）")
+    logger.info(f"加载 Docling 转换器（OCR={'开' if ocr else '关'}，表格 {mode.value}，{threads} 线程）")
     return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)})
 
 

@@ -96,6 +96,7 @@ async def _complete(prompt: str, max_tokens: int) -> str:
         messages=[{"role": "user", "content": prompt}],
         max_tokens=max_tokens,
         temperature=0,
+        extra_body=get_settings().chat_extra_body or None,
     )
     return (resp.choices[0].message.content or "").strip()
 
@@ -226,11 +227,15 @@ async def generate(state: RAGState) -> dict:
         stream=True,
         temperature=0.2,
         stream_options={"include_usage": True},
+        extra_body=settings.chat_extra_body or None,
     )
     async for event in stream:
         if event.usage:
             stats["prompt_tokens"] = event.usage.prompt_tokens
             stats["completion_tokens"] = event.usage.completion_tokens
+            details = getattr(event.usage, "completion_tokens_details", None)
+            if details is not None and getattr(details, "reasoning_tokens", None):
+                stats["reasoning_tokens"] = details.reasoning_tokens
         if not event.choices:
             continue
         delta = event.choices[0].delta.content or ""

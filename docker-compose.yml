@@ -81,6 +81,8 @@ services:
       # 本机已下载的 Docling 模型只读挂载进容器，离线加载，不访问 HuggingFace
       DOCLING_ARTIFACTS_PATH: /models/docling
       HF_HUB_OFFLINE: "1"
+      # Docling 按"CPU 核数 / 并发数"分配线程
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
     volumes:
       - uploads:/data/uploads
       - ./data/models/docling:/models/docling:ro

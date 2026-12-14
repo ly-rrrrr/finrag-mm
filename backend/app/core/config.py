@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     embedding_batch_size: int = 32
     rerank_model: str = "gte-rerank-v2"
     judge_model: str = "gpt-4.1-mini"  # 评测裁判
+    # 透传给模型的额外参数（JSON）。deepseek-v4 / qwen3.5 默认开启思考模式：会先输出成千上万个推理 token，
+    # 首字延迟从几秒变成几十秒，还会占满 max_tokens 导致改写 / 图片描述返回空。RAG 场景默认关闭
+    chat_extra_body: dict = {"thinking": {"type": "disabled"}}
+    vlm_extra_body: dict = {"enable_thinking": False}
 
     # —— 入库 ——
     # PDF 解析：auto = 按页路由（简单页 PyMuPDF4LLM，表格 / 扫描 / 多栏页 Docling）；fast = 全部 PyMuPDF4LLM；
@@ -66,11 +70,19 @@ class Settings(BaseSettings):
     pdf_parser: str = "auto"
     docling_artifacts_path: str | None = None
     docling_batch_pages: int = 8
+    # 哪些表格页交给 Docling：complex = 只有合并单元格多的复杂表格；all = 所有带框线的表格页（第一版策略）
+    docling_tables: str = "complex"
+    # TableFormer 模式：fast 比 accurate 快 2–3 倍；线程数默认按 CPU 核数除以 Worker 并发数
+    docling_table_mode: str = "fast"
+    docling_num_threads: int | None = None
+    worker_concurrency: int = 2
     # 图片过滤：面积占页面比例低于阈值、或短边像素过小的图片（logo、图标、装饰线）不送 VLM
     image_min_area_ratio: float = 0.04
     image_min_side_px: int = 80
     vlm_concurrency: int = 4
     vlm_enabled: bool = True
+    # 研报里的图表多是矢量路径画的（不是嵌入图片），按区域渲染成 PNG 交给 VLM 描述
+    vector_charts_enabled: bool = True
     parent_chunk_chars: int = 1800
     child_chunk_chars: int = 450
     child_chunk_overlap: int = 60

@@ -28,7 +28,7 @@ flowchart LR
 
 | 阶段 | 做什么 | 关键设计 |
 | --- | --- | --- |
-| 解析 | PDF 按页路由：简单页 PyMuPDF4LLM，表格 / 数字报表 / 扫描 / 多栏页 Docling；Word、PPT、Excel、Markdown、图片统一成 Block 序列 | 路由判定每页不到 1 毫秒；Docling 只转换被路由的页（8 页一批，可取消），出错时这批退回快速解析；保留标题层级，表格转 Markdown，页眉页脚与重复 logo 去掉 |
+| 解析 | PDF 按页路由：文字页、规整表格、多栏页走 PyMuPDF4LLM；复杂表格（多层表头 / 合并单元格多）、无框线数字报表、扫描页走 Docling；矢量绘制的图表按区域渲染成图片；Word、PPT、Excel、Markdown、图片统一成 Block 序列 | Docling 只转换被路由的页（8 页一批，可取消），出错时这批退回快速解析；保留标题层级，表格转 Markdown，页眉页脚与重复 logo 去掉 |
 | 图片描述 | VLM 把图表 / 表格截图转成文字 | 面积占比 < 4% 或短边 < 80px 的小图直接过滤；按图片 sha256 缓存描述，跨文档复用；线程池并发调用 |
 | 切块 | 结构感知的父子块 | 父块不跨章节（~1800 字）；子块按句切分并整句重叠（~450 字）；表格、图片描述单独成块，长表格按行拆并重复表头 |
 | 向量化 | 稠密：jina-embeddings-v3；稀疏：jieba 分词 + BM25 词频 | 稀疏向量的 IDF 由 Qdrant 服务端统计，不用自己维护倒排索引 |
@@ -74,7 +74,7 @@ START → rewrite → retrieve → grade ─┬─ 精排分够高 ────�
 | 数据库 | PostgreSQL 16 + SQLAlchemy 2（async）+ Alembic | JSONB 存入库配置和统计；迁移可回滚，CI 中校验模型与迁移一致 |
 | 任务队列 | Celery + Redis | 重试、撤销、`acks_late` 防丢任务；跑在 Linux 容器里 |
 | 向量库 | Qdrant | 原生混合检索（dense + sparse + RRF）、payload 过滤、多向量（为视觉检索预留） |
-| 文档解析 | PyMuPDF4LLM + Docling 按页路由 | 年报里大部分是纯文字页，PyMuPDF4LLM 每页 < 0.5 秒；表格、扫描、多栏页交给版面与表格识别更准的 Docling（CPU 每页约 2 秒），慢的解析只花在需要的页上。模型本地离线加载 |
+| 文档解析 | PyMuPDF4LLM + Docling 按页路由 | PyMuPDF4LLM 每页 < 0.5 秒，规整表格也能切对；Docling 的表格结构识别更准但 CPU 上每页数秒，只用在 PyMuPDF 容易切错的复杂表格、无框线报表和扫描页。第一版把所有表格页和多栏页都交给 Docling，评测集 553 页路由了 341 页、入库 2.5 小时；按合并单元格判定复杂度后降到 134 页。模型本地离线加载 |
 | 模型 | 生成 deepseek-v4-flash、VLM qwen3.5-35b-a3b、Embedding jina-embeddings-v3、Rerank gte-rerank-v2 | 通过 OpenAI 兼容网关调用，按性价比选择，全部可在 `.env` 中替换 |
 | 编排 | LangGraph | 问答是带条件分支和循环的多步流程（按精排分决定是否改写补检），用状态图表达比手写 if/while 清楚，节点可单测、可流式输出 |
 | 观测 | Langfuse（OpenTelemetry） | 开源、可自托管；每次问答的节点耗时、模型 token 与成本可追踪；支持只上报元数据保护隐私 |
