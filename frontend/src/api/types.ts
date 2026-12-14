@@ -98,6 +98,7 @@ export interface ChunkItem {
   content: string
   page_start: number | null
   page_end: number | null
+  image_sha256?: string | null
 }
 
 export interface ChunkPage {

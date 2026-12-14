@@ -112,3 +112,35 @@ def caption_image(image: bytes, mime: str = "image/png", context: str | None = N
     )
     text = (resp.choices[0].message.content or "").strip()
     return "" if text.startswith(NO_INFO) or len(text) < 8 else text
+
+
+REREAD_PROMPT = """请根据问题读取这张图（图表 / 表格 / 截图），只写和问题有关、图上看得到的信息：
+- 列出问题涉及的系列、类别和对应数值，标明单位；注意按图例颜色区分系列，不要张冠李戴；
+- 图上没标数值时写"约"并说明是按刻度估读，读不出就写"图中无法读出"；
+- 不推测、不补充图外知识，不要直接回答问题。
+问题：{question}
+入库时的图片描述（可能不完整或有误，以图为准）：{caption}"""
+
+
+async def areread_image(image: bytes, mime: str, question: str, caption: str = "") -> str:
+    """问答时针对问题重新读图（"look at images twice"）。"""
+    data_url = f"data:{mime};base64,{base64.b64encode(image).decode()}"
+    resp = await async_client().chat.completions.create(
+        model=get_settings().vlm_model,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                    {
+                        "type": "text",
+                        "text": REREAD_PROMPT.format(question=question, caption=caption[:1500] or "无"),
+                    },
+                ],
+            }
+        ],
+        max_tokens=800,
+        temperature=0.1,
+        extra_body=get_settings().vlm_extra_body or None,
+    )
+    return (resp.choices[0].message.content or "").strip()

@@ -13,7 +13,7 @@ from app.api.deps import DB, CurrentUser, get_owned_kb
 from app.core.config import get_settings
 from app.models import Chunk, Document, DocumentStatus, IngestJob, JobStatus, User, utcnow
 from app.schemas import ChunkOut, ChunkPage, DocumentOut, IngestJobOut
-from app.services import tasks_client, vector_store
+from app.services import storage, tasks_client, vector_store
 from app.services.storage import UploadTooLarge, save_upload
 
 router = APIRouter(tags=["documents"])
@@ -182,6 +182,21 @@ async def get_chunk(chunk_id: int, db: DB, user: CurrentUser) -> Chunk:
         raise HTTPException(status_code=404, detail="切块不存在")
     await _get_owned_doc(db, chunk.document_id, user)
     return chunk
+
+
+@router.get("/chunks/{chunk_id}/image")
+async def get_chunk_image(chunk_id: int, db: DB, user: CurrentUser) -> FileResponse:
+    """图片切块对应的原图（MinerU 裁出的图表 / 页面区域截图）。"""
+    chunk = await db.get(Chunk, chunk_id)
+    if chunk is None or not chunk.image_sha256:
+        raise HTTPException(status_code=404, detail="该切块没有图片")
+    await _get_owned_doc(db, chunk.document_id, user)
+    path = storage.image_path(chunk.image_sha256)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="图片文件不存在（重新入库后可恢复）")
+    with path.open("rb") as fh:
+        head = fh.read(8)
+    return FileResponse(path, media_type=storage.image_mime(head))
 
 
 @router.post("/documents/{doc_id}/reingest", response_model=DocumentOut)

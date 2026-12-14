@@ -13,7 +13,7 @@ from app.core.config import get_settings
 from app.ingest.chunking import build_chunks, document_title, embedding_text
 from app.ingest.parsers import Block, ParsedDocument, parse_file
 from app.models import Chunk, ImageCaption
-from app.services import llm, sparse, vector_store
+from app.services import llm, sparse, storage, vector_store
 from app.worker.pipeline import IngestContext, Stage, validate_file
 
 
@@ -144,6 +144,11 @@ def caption_stage(ctx: IngestContext) -> None:
 
     for sha, indices in by_sha.items():
         caption = captions.get(sha) or ""
+        if caption:  # 有效描述的图片保存原图，问答时可以带原图回看、前端可以显示
+            try:
+                storage.save_image(sha, parsed.blocks[indices[0]].image.data)
+            except OSError as exc:
+                logger.warning(f"保存图片失败 {sha[:12]}: {exc}")
         for i in indices:
             parsed.blocks[i].text = f"[图片] {caption}" if caption else ""
     ctx.stats["images_described"] = sum(1 for sha in by_sha if captions.get(sha))
@@ -186,6 +191,7 @@ def chunk_stage(ctx: IngestContext) -> None:
                 content=c.content,
                 page_start=c.page_start,
                 page_end=c.page_end,
+                image_sha256=c.image_sha256,
             )
             session.add(child)
             children.append((child, p.heading))

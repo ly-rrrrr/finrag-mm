@@ -187,7 +187,7 @@ async def test_low_confidence_triggers_refine_and_multi_query(auth_client, kb_wi
         f"/api/conversations/{conv['id']}/messages", json={"content": "不良率怎么样"}
     )
     events = parse_sse(resp.text, keep_progress=True)
-    steps = [d["step"] for e, d in events if e == "progress"]
+    steps = [d["step"] for e, d in events if e == "progress" and d["step"] != "vision"]
     assert steps == ["retrieve", "refine", "retrieve"]
     stats = events[-1][1]["stats"]
     assert len(stats["rounds"]) == 2  # 最多补检 1 轮
@@ -262,3 +262,30 @@ async def test_langfuse_traces_graph_nodes(auth_client, kb_with_doc, fake_llm, m
     inputs = " ".join(str(s.attributes.get("langfuse.observation.input", "")) for s in spans)
     assert (json.dumps("不良率怎么样") in inputs) is capture_content
     lf.shutdown()
+
+
+async def test_answer_rereads_chart_image_with_question(auth_client, kb_with_doc, fake_llm, monkeypatch):
+    """命中图表切块时，问答带原图和问题再读一遍，结果追加到上下文。"""
+    conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
+    resp = await auth_client.post(
+        f"/api/conversations/{conv['id']}/messages", json={"content": "柱状图里 2024 年营业收入是多少"}
+    )
+    events = parse_sse(resp.text, keep_progress=True)
+    assert any(e == "progress" and d["step"] == "vision" for e, d in events)
+    stats = events[-1][1]["stats"]
+    assert stats["vision_reread"] == 1
+    vision_calls = [r for r in fake_llm.chat_requests if isinstance(r["messages"][-1]["content"], list)]
+    assert len(vision_calls) == 1
+    assert vision_calls[0]["messages"][-1]["content"][0]["type"] == "image_url"
+    final_prompt = next(r for r in fake_llm.chat_requests if r.get("stream"))["messages"][-1]["content"]
+    assert "针对本问题重新读图" in final_prompt
+
+    # 关闭开关后不再读图
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "answer_vision_reread", False)
+    fake_llm.chat_requests.clear()
+    await auth_client.post(
+        f"/api/conversations/{conv['id']}/messages", json={"content": "柱状图里 2024 年营业收入是多少"}
+    )
+    assert not [r for r in fake_llm.chat_requests if isinstance(r["messages"][-1]["content"], list)]

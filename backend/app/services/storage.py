@@ -36,3 +36,22 @@ async def save_upload(file: UploadFile, kb_id: int) -> tuple[Path, int, str]:
         target.unlink(missing_ok=True)
         raise
     return target, size, digest.hexdigest()
+
+
+def image_path(sha256: str) -> Path:
+    """图片切块的原图位置（按内容寻址，跨文档共用）。"""
+    return get_settings().upload_dir / "images" / sha256[:2] / f"{sha256}.img"
+
+
+def save_image(sha256: str, data: bytes) -> None:
+    path = image_path(sha256)
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+def image_mime(data: bytes) -> str:
+    return "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"

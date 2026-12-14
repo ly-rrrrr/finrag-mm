@@ -379,7 +379,56 @@ def render_report(result: dict) -> str:
         q = r["question"].replace("|", "/")[:60]
         reason = j.get("reason", "").replace("|", "/")
         lines.append(f"| {q} | {r['category']} | {r['rank'] or '-'} | {j.get('score', '-')} | {reason} |")
+    lines += ["", "## 逐题详情", ""]
+    lines += render_details(result["rows"])
     return "\n".join(lines) + "\n"
+
+
+def _pages(item: dict) -> str:
+    pages = item.get("pages") or []
+    if not pages:
+        return "?"
+    return f"{pages[0]}" if len(pages) == 1 or pages[0] == pages[-1] else f"{pages[0]}-{pages[-1]}"
+
+
+def render_details(rows: list[dict]) -> list[str]:
+    """每题完整展示：问题、参考答案、系统回答、裁判投票与理由、标准页与检索命中页。"""
+    out: list[str] = []
+    for i, r in enumerate(rows, start=1):
+        j = r.get("judge", {})
+        votes = j.get("votes")
+        mark = {2: "✅", 1: "🟡", 0: "❌"}.get(j.get("score"), "")
+        gold = r.get("gold") or {}
+        gold_pages = "、".join(str(p) for p in gold.get("pages", []))
+        retrieved = r.get("retrieved") or []
+        if isinstance(retrieved, str):
+            retrieved_text = retrieved[:300]
+        else:
+            retrieved_text = "；".join(
+                f"{k}. {Path(str(x.get('file', ''))).stem[:24]} 第{_pages(x)}页（{x.get('score')}）"
+                for k, x in enumerate(retrieved, start=1)
+            )
+        out += [
+            f"### {i}. {mark} {r['id']}（{r['category']}）",
+            "",
+            f"- **得分**：{j.get('score', '-')}" + (f"（投票 {votes}）" if votes else ""),
+            f"- **检索**：标准页 {Path(str(gold.get('file', ''))).stem[:30]} 第 {gold_pages} 页，"
+            f"命中排名 {r.get('rank') or '未命中'}"
+            + (f"（±1 页：{r.get('rank_tol1')}）" if r.get("rank_tol1") else ""),
+            f"- **检索结果**：{retrieved_text}",
+            "",
+            f"**问题**：{r['question']}",
+            "",
+            f"**参考答案**：{r['reference']}",
+            "",
+            "**系统回答**：",
+            "",
+            "\n".join(f"> {line}" for line in (r.get("answer") or "（未生成）").splitlines()),
+            "",
+            f"**裁判理由**：{j.get('reason', '')}",
+            "",
+        ]
+    return out
 
 
 GROUPS = {

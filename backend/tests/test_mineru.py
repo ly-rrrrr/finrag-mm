@@ -77,9 +77,29 @@ def test_html_table_expands_merged_cells():
         "<tr><th>本集团</th><th>本行</th></tr><tr><td>AAA</td><td>1</td><td>2</td></tr></table>"
     )
     lines = md.splitlines()
-    assert lines[0] == "| 项目 | 2023年 | 2023年 |"
-    assert lines[2] == "| 项目 | 本集团 | 本行 |"  # 跨行的"项目"复制到第二行
-    assert lines[3] == "| AAA | 1 | 2 |"
+    # 两层表头合并成一行完整列名；跨行的"项目"不重复
+    assert lines[0] == "| 项目 | 2023年·本集团 | 2023年·本行 |"
+    assert lines[2] == "| AAA | 1 | 2 |"
+
+
+def test_html_table_three_column_groups():
+    md = html_table_to_markdown(
+        "<table><tr><td rowspan=2>项目</td><td colspan=3>期末余额</td><td colspan=3>期初余额</td></tr>"
+        "<tr><td>账面余额</td><td>跌价准备</td><td>账面价值</td><td>账面余额</td><td>跌价准备</td><td>账面价值</td></tr>"
+        "<tr><td>原材料</td><td>145,301,523.29</td><td>3,719,791.64</td><td>141,581,731.65</td>"
+        "<td>131,292,647.38</td><td>1,076,737.88</td><td>130,215,909.50</td></tr></table>"
+    )
+    lines = md.splitlines()
+    assert lines[0] == (
+        "| 项目 | 期末余额·账面余额 | 期末余额·跌价准备 | 期末余额·账面价值 "
+        "| 期初余额·账面余额 | 期初余额·跌价准备 | 期初余额·账面价值 |"
+    )
+    assert lines[2].startswith("| 原材料 | 145,301,523.29 |")
+    # 单层表头、第二行是数据：不误合并
+    simple = html_table_to_markdown(
+        "<table><tr><td>项目</td><td>金额</td></tr><tr><td>A</td><td>1</td></tr></table>"
+    )
+    assert simple.splitlines() == ["| 项目 | 金额 |", "|---|---|", "| A | 1 |"]
 
 
 def test_zip_to_blocks_maps_structure_captions_and_continued_tables():
@@ -91,6 +111,7 @@ def test_zip_to_blocks_maps_structure_captions_and_continued_tables():
     assert [b.level for b in blocks[:2]] == [1, 2]
     table = blocks[3]
     assert "表 12" in table.caption and "不含应计利息" in table.caption
+    assert table.text.splitlines()[0] == "| 评级 | 2023年·本集团 | 2023年·本行 |"
     assert table.text.splitlines()[-2:] == ["| AA | 50 | 40 |", "| A | 5 | 4 |"]  # 续表接上，去掉分隔行
     image = blocks[4]
     assert image.caption == "图 3 不良贷款率走势 资料来源：公司公告"

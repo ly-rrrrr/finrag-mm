@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import zipfile
 from html.parser import HTMLParser
 
@@ -64,8 +65,30 @@ class _TableHTML(HTMLParser):
             self._cell.append(data)
 
 
+_NUMERIC = re.compile(r"^[\d,.\-−()%％\s]+$")
+_MAX_HEADER_ROWS = 4
+
+
+def _header_rows(parser_rows: list, grid: dict, n_rows: int, n_cols: int) -> int:
+    """多层表头的行数：第一行总是表头；上一行有横向合并（colspan）或有纵向合并延伸下来、
+    且这一行基本没有数字时，这一行也是表头（如"期末余额"下面的"账面余额 / 跌价准备 / 账面价值"）。"""
+    h = 1
+    while h < min(n_rows, _MAX_HEADER_ROWS):
+        prev = parser_rows[h - 1] if h - 1 < len(parser_rows) else []
+        spans_down = any(rowspan > 1 for row in parser_rows[:h] for _, rowspan, _ in row)
+        has_colspan = any(colspan > 1 for _, _, colspan in prev)
+        cells = [grid.get((h, c), "") for c in range(n_cols)]
+        numeric = sum(1 for x in cells if x and _NUMERIC.match(x))
+        if (has_colspan or spans_down) and numeric == 0:
+            h += 1
+        else:
+            break
+    return h
+
+
 def html_table_to_markdown(html: str) -> str:
-    """HTML 表格 → Markdown；合并单元格把值复制到它覆盖的每个格子，保证每一行都能独立读懂。"""
+    """HTML 表格 → Markdown。合并单元格把值复制到它覆盖的每个格子；多层表头合并成一行完整列名
+    （"期末余额·账面余额"），保证每一行、每一列都能独立读懂，模型不会把"账面价值"当成"账面余额"。"""
     parser = _TableHTML()
     parser.feed(html)
     grid: dict[tuple[int, int], str] = {}
@@ -82,12 +105,19 @@ def html_table_to_markdown(html: str) -> str:
         return ""
     n_rows = max(r for r, _ in grid) + 1
     n_cols = max(c for _, c in grid) + 1
-    lines = []
-    for r in range(n_rows):
+    h = _header_rows(parser.rows, grid, n_rows, n_cols)
+    header = []
+    for c in range(n_cols):
+        parts: list[str] = []
+        for r in range(h):
+            text = grid.get((r, c), "")
+            if text and (not parts or parts[-1] != text):
+                parts.append(text)
+        header.append("·".join(parts))
+    lines = ["| " + " | ".join(x.replace("|", "/") for x in header) + " |", "|" + "---|" * n_cols]
+    for r in range(h, n_rows):
         cells = [grid.get((r, c), "").replace("|", "/") for c in range(n_cols)]
         lines.append("| " + " | ".join(cells) + " |")
-        if r == 0:
-            lines.append("|" + "---|" * n_cols)
     return "\n".join(lines)
 
 

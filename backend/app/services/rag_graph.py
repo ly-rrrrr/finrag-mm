@@ -14,6 +14,7 @@
 只检索不生成（/search 接口、离线评测）时用不带 generate 的同一张图，保证评测的就是线上链路。
 """
 
+import asyncio
 import json
 import re
 import time
@@ -26,7 +27,7 @@ from loguru import logger
 
 from app.core.config import get_settings
 from app.db.session import get_async_sessionmaker
-from app.services import llm, tracing
+from app.services import llm, storage, tracing
 from app.services.retrieval import Hit, build_context, retrieve
 
 SYSTEM_PROMPT = """你是金融文档问答助手。请只根据"参考资料"回答用户问题：
@@ -102,6 +103,51 @@ async def _complete(prompt: str, max_tokens: int) -> str:
         extra_body=get_settings().chat_extra_body or None,
     )
     return (resp.choices[0].message.content or "").strip()
+
+
+async def _reread_images(question: str, all_hits: list[Hit], chosen: list[Hit], stats: dict) -> None:
+    """精排结果里的图表切块：带原图和问题让 VLM 定向再读一遍，结果追加到对应上下文后面。
+
+    只看进入上下文的父块里的图片（按精排名次取前几张），并行调用、单张超时或失败就跳过。
+    """
+    settings = get_settings()
+    keys = {h.parent_id or h.chunk_id: h for h in chosen}
+    targets: list[tuple[Hit, Hit, bytes]] = []
+    seen: set[str] = set()
+    for h in all_hits:
+        if h.source_type != "image" or not h.image_sha256 or h.image_sha256 in seen:
+            continue
+        owner = keys.get(h.parent_id or h.chunk_id)
+        path = storage.image_path(h.image_sha256)
+        if owner is None or not path.exists():
+            continue
+        seen.add(h.image_sha256)
+        targets.append((h, owner, path.read_bytes()))
+        if len(targets) >= settings.answer_vision_max_images:
+            break
+    if not targets:
+        return
+    _emit("progress", {"step": "vision", "message": f"正在针对问题重新读取 {len(targets)} 张图表"})
+    t0 = time.perf_counter()
+
+    async def read(hit: Hit, data: bytes) -> str:
+        try:
+            return await asyncio.wait_for(
+                llm.areread_image(data, storage.image_mime(data), question, hit.content),
+                settings.answer_vision_timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - 读图失败就用入库时的描述
+            logger.warning(f"问答时读图失败 {hit.image_sha256[:12]}: {exc}")
+            return ""
+
+    results = await asyncio.gather(*(read(h, data) for h, _, data in targets))
+    used = 0
+    for (hit, owner, _), text in zip(targets, results, strict=True):
+        if text:
+            owner.context = f"{owner.context}\n\n【针对本问题重新读图（第{hit.page_start}页）】\n{text}"
+            used += 1
+    stats["vision_reread"] = used
+    stats["vision_ms"] = round((time.perf_counter() - t0) * 1000)
 
 
 # —— 节点 ——
@@ -211,7 +257,11 @@ def after_refine(state: RAGState) -> Literal["retrieve", "done"]:
 @tracing.observe("generate", as_type="chain")
 async def generate(state: RAGState) -> dict:
     settings = get_settings()
-    hits = build_context(state.get("hits") or [], settings.max_context_chars)
+    all_hits = state.get("hits") or []
+    hits = build_context(all_hits, settings.max_context_chars)
+    stats = dict(state.get("stats") or {})
+    if settings.answer_vision_reread:
+        await _reread_images(state["question"], all_hits, hits, stats)
     citations = citation_payload(hits)
     _emit("citations", {"citations": citations, "query": state["query"]})
 
@@ -220,7 +270,6 @@ async def generate(state: RAGState) -> dict:
     sources = format_sources(hits) if hits else "（没有检索到相关资料）"
     messages.append({"role": "user", "content": f"参考资料：\n{sources}\n\n问题：{state['question']}"})
 
-    stats = dict(state.get("stats") or {})
     started = state.get("started_at") or time.perf_counter()
     t_gen = time.perf_counter()
     answer = ""

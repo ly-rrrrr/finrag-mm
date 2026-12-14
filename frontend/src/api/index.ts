@@ -61,6 +61,10 @@ export const documentApi = {
   chunks: (id: number, params: { source_type?: string; q?: string; page?: number; size?: number }) =>
     http.get<ChunkPage>(`/documents/${id}/chunks`, { params }).then((r) => r.data),
   chunk: (chunkId: number) => http.get<ChunkItem>(`/chunks/${chunkId}`).then((r) => r.data),
+  chunkImageUrl: (chunkId: number) =>
+    http
+      .get<Blob>(`/chunks/${chunkId}/image`, { responseType: 'blob' })
+      .then((r) => URL.createObjectURL(r.data)),
   reingest: (id: number) => http.post<KbDocument>(`/documents/${id}/reingest`).then((r) => r.data),
   remove: (id: number) => http.delete(`/documents/${id}`),
 }

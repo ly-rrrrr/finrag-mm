@@ -33,6 +33,7 @@ class Hit:
     content: str
     context: str
     score: float
+    image_sha256: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -130,6 +131,7 @@ async def retrieve(
                 content=chunk.content,
                 context=parent.content if parent else chunk.content,
                 score=round(score, 4),
+                image_sha256=chunk.image_sha256,
             )
         )
     return hits, stats

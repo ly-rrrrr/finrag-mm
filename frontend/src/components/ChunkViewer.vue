@@ -21,6 +21,23 @@ const keyword = ref('')
 const loading = ref(false)
 // 展开查看的父块（回答时实际交给大模型的上下文）
 const parents = ref<Record<number, ChunkItem | 'loading'>>({})
+// 图片块的原图（入库时保存，回答时会再次交给 VLM 读图）
+const images = ref<Record<number, string | 'loading' | 'error'>>({})
+
+async function toggleImage(c: ChunkItem) {
+  const cur = images.value[c.id]
+  if (cur) {
+    if (cur.startsWith('blob:')) URL.revokeObjectURL(cur)
+    delete images.value[c.id]
+    return
+  }
+  images.value[c.id] = 'loading'
+  try {
+    images.value[c.id] = await documentApi.chunkImageUrl(c.id)
+  } catch {
+    images.value[c.id] = 'error'
+  }
+}
 
 async function load() {
   if (!props.doc) return
@@ -68,6 +85,7 @@ watch(
     sourceType.value = ''
     keyword.value = ''
     parents.value = {}
+    images.value = {}
     load()
   },
 )
@@ -97,12 +115,20 @@ watch(
           <span class="chars">{{ c.content.length }} 字</span>
           <el-button v-if="doc && c.page_start" link type="primary" size="small"
             @click="documentApi.openFile(doc.id, c.page_start)">原文</el-button>
+          <el-button v-if="c.image_sha256" link type="primary" size="small" @click="toggleImage(c)">
+            {{ images[c.id] ? '收起图片' : '图片' }}
+          </el-button>
           <el-button v-if="c.parent_id" link type="primary" size="small" @click="toggleParent(c)">
             {{ parents[c.parent_id] ? '收起上下文' : '上下文' }}
           </el-button>
         </div>
         <!-- eslint-disable-next-line vue/no-v-html -->
         <div class="content" v-html="renderMarkdown(c.content)" />
+        <div v-if="images[c.id]" class="image">
+          <span v-if="images[c.id] === 'loading'">加载中…</span>
+          <span v-else-if="images[c.id] === 'error'">原图不存在（旧版本入库未保存图片）</span>
+          <img v-else :src="images[c.id]" alt="原图" />
+        </div>
         <div v-if="c.parent_id && parents[c.parent_id]" class="parent">
           <div class="parent-title">所属父块（命中后回填给大模型的上下文）</div>
           <span v-if="parents[c.parent_id] === 'loading'">加载中…</span>
@@ -166,6 +192,11 @@ watch(
 }
 .content :deep(p) {
   margin: 0.2em 0;
+}
+.image img {
+  max-width: 100%;
+  border: 1px solid var(--el-border-color-lighter);
+  margin-top: 6px;
 }
 .parent {
   margin-top: 8px;

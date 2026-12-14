@@ -104,6 +104,11 @@ class Settings(BaseSettings):
     # 自适应检索（LangGraph）：精排最高分低于阈值时，让大模型改写 / 拆分问题再检索，最多补检 agentic_max_rounds 轮。
     # 默认关闭：20 题评测里触发了 35%，没有一题因此多命中，却给这些题多花 5–10 秒（漏检主要因为表格 / 图表内容
     # 没解析进库，而不是问法不对）。保留开关，换了数据集可以再评
+    # 问答时回看原图：精排结果里有图表切块时，把原图和问题一起交给 VLM 定向读取，结果拼进上下文。
+    # 入库时的图片描述是"通用转写"，问题关心的那个数值可能没写、或读错了系列
+    answer_vision_reread: bool = True
+    answer_vision_max_images: int = 2
+    answer_vision_timeout: float = 30.0
     agentic_retrieval: bool = False
     agentic_min_score: float = 0.3
     agentic_max_rounds: int = 1

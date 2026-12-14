@@ -20,6 +20,7 @@ class ChildChunk:
     source_type: str  # text | table | image
     page_start: int | None
     page_end: int | None
+    image_sha256: str | None = None
 
 
 @dataclass
@@ -37,6 +38,7 @@ class _Unit:
     text: str
     page: int | None
     caption: str = ""
+    image_sha256: str | None = None
 
 
 _LEAD_MAX_CHARS = 120  # 表格前面多短的一行文字算"表名 / 单位"
@@ -115,7 +117,8 @@ def _sections(blocks: list[Block]) -> list[tuple[str, list[_Unit]]]:
                 stack.pop()
             stack.append((b.level, b.text))
         elif b.text.strip():
-            units.append(_Unit(b.kind, b.text.strip(), b.page, getattr(b, "caption", "") or ""))
+            sha = b.image.sha256 if b.kind == "image" and b.image is not None else None
+            units.append(_Unit(b.kind, b.text.strip(), b.page, getattr(b, "caption", "") or "", sha))
     if units:
         sections.append((heading_path(), units))
     return sections
@@ -199,7 +202,7 @@ def build_chunks(
                 pieces = split_table(u.text, child_chars * 2) if u.kind == "table" else [u.text]
                 for piece in pieces:
                     content = "\n".join(x for x in (lead, piece, note) if x)
-                    parent.children.append(ChildChunk(content, u.kind, u.page, u.page))
+                    parent.children.append(ChildChunk(content, u.kind, u.page, u.page, u.image_sha256))
             flush_text()
             parents.append(parent)
     return parents

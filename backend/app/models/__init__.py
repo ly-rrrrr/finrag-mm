@@ -151,6 +151,8 @@ class Chunk(Base):
     content: Mapped[str] = mapped_column(Text)
     page_start: Mapped[int | None] = mapped_column(Integer, default=None)  # 从 1 开始
     page_end: Mapped[int | None] = mapped_column(Integer, default=None)
+    # 图片切块对应的原图（按内容 sha256 存在 UPLOAD_DIR/images/ 下），问答时可以带原图回看
+    image_sha256: Mapped[str | None] = mapped_column(String(64), default=None)
 
 
 class ImageCaption(Base):
