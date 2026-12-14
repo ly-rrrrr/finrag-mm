@@ -14,6 +14,7 @@ const activeId = ref<number>()
 const messages = ref<ChatMessage[]>([])
 const input = ref('')
 const streaming = ref(false)
+const progress = ref('')
 const listEl = ref<HTMLElement>()
 let controller: AbortController | undefined
 
@@ -74,6 +75,7 @@ async function send() {
   // 通过数组取回响应式代理，流式更新时界面才会刷新
   const reply = messages.value[messages.value.length - 1]!
   streaming.value = true
+  progress.value = ''
   controller = new AbortController()
   scrollToBottom()
   try {
@@ -81,7 +83,11 @@ async function send() {
       convId,
       question,
       {
-        onCitations: (citations) => (reply.citations = citations),
+        onProgress: (_step, message) => (progress.value = message),
+        onCitations: (citations) => {
+          reply.citations = citations
+          progress.value = '正在生成回答…'
+        },
         onDelta: (text) => {
           reply.content += text
           scrollToBottom()
@@ -175,7 +181,9 @@ onBeforeUnmount(stop)
         <div v-for="(m, i) in messages" :key="m.id || i" class="msg" :class="m.role">
           <div v-if="m.role === 'user'" class="bubble">{{ m.content }}</div>
           <div v-else class="bubble">
-            <div v-if="!m.content && streaming" class="thinking">正在检索并生成…</div>
+            <div v-if="!m.content && streaming && i === messages.length - 1" class="thinking">
+              {{ progress || '正在检索并生成…' }}
+            </div>
             <div class="answer" @click="onAnswerClick(m, $event)" v-html="renderAnswer(m.content, m.citations.length)" />
             <div v-if="m.citations.length" class="citations">
               <span class="label">引用</span>
@@ -195,6 +203,9 @@ onBeforeUnmount(stop)
                 <span v-if="m.stats[key] !== undefined">{{ label }} {{ m.stats[key] }} ms</span>
               </template>
               <span v-if="m.stats.rewritten_query">· 检索用问题：{{ m.stats.rewritten_query }}</span>
+              <span v-if="(m.stats.rounds?.length ?? 0) > 1">
+                · 相关度偏低已补检：{{ m.stats.rounds![1]!.queries.slice(1).join('；') }}
+              </span>
             </div>
           </div>
         </div>

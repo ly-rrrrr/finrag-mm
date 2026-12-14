@@ -9,7 +9,7 @@ from app.api.deps import DB, CurrentUser, get_owned_kb
 from app.models import Conversation, Message, User
 from app.schemas import AskRequest, ConversationCreate, ConversationOut, MessageOut, SearchRequest
 from app.services.chat import answer_stream
-from app.services.retrieval import retrieve
+from app.services.chat import search as run_search
 
 router = APIRouter(tags=["chat"])
 
@@ -84,7 +84,7 @@ async def ask(conv_id: int, body: AskRequest, db: DB, user: CurrentUser) -> Stre
 
 @router.post("/knowledge-bases/{kb_id}/search")
 async def search(kb_id: int, body: SearchRequest, db: DB, user: CurrentUser) -> dict:
-    """只检索不生成，用于调试召回效果和离线评测。"""
+    """只检索不生成（与问答同一条检索链路，含自适应补检），用于调试召回效果和离线评测。"""
     await get_owned_kb(db, kb_id, user)
-    hits, stats = await retrieve(db, kb_id, body.query, body.top_n, mode=body.mode, rerank=body.rerank)
+    hits, stats = await run_search(kb_id, body.query, body, user_id=user.id)
     return {"hits": [h.to_dict() for h in hits], "stats": stats}

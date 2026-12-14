@@ -1,6 +1,7 @@
 """模型服务客户端：生成、VLM、Embedding、Rerank，统一走 OpenAI 兼容网关。
 
 - Worker（同步）用 ``OpenAI``，并发用线程池；API（异步）用 ``AsyncOpenAI`` 做流式生成。
+- 开启 Langfuse 时，API 的异步客户端换成 Langfuse 封装版，调用自动进入问答链路追踪。
 - 测试里整体替换本模块的函数，不发真实请求。
 """
 
@@ -11,6 +12,7 @@ import httpx
 from openai import AsyncOpenAI, OpenAI
 
 from app.core.config import get_settings
+from app.services import tracing
 
 
 class ModelNotConfigured(RuntimeError):
@@ -33,7 +35,8 @@ def sync_client() -> OpenAI:
 @lru_cache
 def async_client() -> AsyncOpenAI:
     s = get_settings()
-    return AsyncOpenAI(base_url=s.llm_base_url, api_key=_api_key(), timeout=s.llm_timeout, max_retries=2)
+    cls = tracing.openai_module().AsyncOpenAI if tracing.enabled() else AsyncOpenAI
+    return cls(base_url=s.llm_base_url, api_key=_api_key(), timeout=s.llm_timeout, max_retries=2)
 
 
 def embed(texts: list[str], task: str = "retrieval.passage") -> list[list[float]]:

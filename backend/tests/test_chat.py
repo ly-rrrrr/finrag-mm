@@ -30,11 +30,12 @@ async def kb_with_doc(auth_client, fake_llm, monkeypatch, tmp_path):
     return kb_id
 
 
-def parse_sse(body: str) -> list[tuple[str, dict]]:
+def parse_sse(body: str, keep_progress: bool = False) -> list[tuple[str, dict]]:
     events = []
     for block in body.strip().split("\n\n"):
         lines = dict(line.split(": ", 1) for line in block.splitlines())
-        events.append((lines["event"], json.loads(lines["data"])))
+        if lines["event"] != "progress" or keep_progress:
+            events.append((lines["event"], json.loads(lines["data"])))
     return events
 
 
@@ -141,3 +142,97 @@ async def test_ask_accepts_retrieval_options(auth_client, kb_with_doc):
     )
     done = parse_sse(resp.text)[-1][1]
     assert done["stats"]["mode"] == "sparse" and done["stats"]["rerank"] is False
+
+
+# —— 自适应检索（LangGraph）——
+
+
+async def test_confident_retrieval_takes_one_round(auth_client, kb_with_doc, fake_llm):
+    body = (
+        await auth_client.post(
+            f"/api/knowledge-bases/{kb_with_doc}/search", json={"query": "不良贷款率是多少"}
+        )
+    ).json()
+    assert len(body["stats"]["rounds"]) == 1
+    assert not fake_llm.chat_requests  # 一轮检索不调用生成模型
+
+
+async def test_low_confidence_triggers_refine_and_multi_query(auth_client, kb_with_doc, fake_llm):
+    fake_llm.rerank_scale = 0.1  # 精排分整体压低，低于 AGENTIC_MIN_SCORE
+    conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
+    resp = await auth_client.post(
+        f"/api/conversations/{conv['id']}/messages", json={"content": "不良率怎么样"}
+    )
+    events = parse_sse(resp.text, keep_progress=True)
+    steps = [d["step"] for e, d in events if e == "progress"]
+    assert steps == ["retrieve", "refine", "retrieve"]
+    stats = events[-1][1]["stats"]
+    assert len(stats["rounds"]) == 2  # 最多补检 1 轮
+    assert stats["rounds"][1]["queries"] == ["不良率怎么样", *fake_llm.refine_queries]
+    assert stats["retrieve_ms"] == sum(r["retrieve_ms"] for r in stats["rounds"])
+    assert [e for e, _ in events if e != "progress"][-1] == "done"
+
+
+@pytest.mark.parametrize("options", [{"agentic": False}, {"rerank": False}])
+async def test_refine_skipped_when_disabled_or_scores_unreliable(auth_client, kb_with_doc, fake_llm, options):
+    fake_llm.rerank_scale = 0.1
+    body = (
+        await auth_client.post(
+            f"/api/knowledge-bases/{kb_with_doc}/search", json={"query": "不良率怎么样", **options}
+        )
+    ).json()
+    assert len(body["stats"]["rounds"]) == 1
+    assert not fake_llm.chat_requests
+
+
+async def test_refine_without_new_queries_answers_with_existing_hits(auth_client, kb_with_doc, fake_llm):
+    fake_llm.rerank_scale = 0.1
+    fake_llm.refine_queries = ["不良率怎么样"]  # 与原问题相同，没有新查询
+    body = (
+        await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/search", json={"query": "不良率怎么样"})
+    ).json()
+    assert len(body["stats"]["rounds"]) == 1 and body["hits"]
+
+
+# —— 链路追踪（Langfuse）——
+
+
+@pytest.mark.parametrize("capture_content", [True, False])
+async def test_langfuse_traces_graph_nodes(auth_client, kb_with_doc, fake_llm, monkeypatch, capture_content):
+    from langfuse import Langfuse
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from app.core.config import get_settings
+    from app.services import tracing
+
+    settings = get_settings()
+    public_key = f"pk-lf-test-{capture_content}"  # Langfuse 按公钥复用实例，两组参数各用一个
+    monkeypatch.setattr(settings, "langfuse_public_key", public_key)
+    monkeypatch.setattr(settings, "langfuse_secret_key", "sk-lf-test")
+    exporter = InMemorySpanExporter()
+    lf = Langfuse(
+        public_key=public_key,
+        secret_key="sk-lf-test",
+        base_url="http://127.0.0.1:9",
+        span_exporter=exporter,
+        mask=None if capture_content else tracing._mask,
+    )
+    monkeypatch.setattr(tracing, "client", lambda: lf)
+
+    fake_llm.rerank_scale = 0.1
+    conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
+    await auth_client.post(f"/api/conversations/{conv['id']}/messages", json={"content": "不良率怎么样"})
+    lf.flush()
+
+    spans = exporter.get_finished_spans()
+    names = [s.name for s in spans]
+    root = next(s for s in spans if s.name == "rag-answer")
+    for node in ("rewrite", "retrieve", "refine", "generate"):
+        span = next(s for s in spans if s.name == node)
+        assert span.parent.span_id == root.context.span_id  # 节点挂在同一条 trace 的根 span 下
+    assert names.count("retrieve") == 2
+    session = {s.attributes.get("session.id") for s in spans}
+    assert session == {f"conversation-{conv['id']}"}, session
+    inputs = " ".join(str(s.attributes.get("langfuse.observation.input", "")) for s in spans)
+    assert (json.dumps("不良率怎么样") in inputs) is capture_content
+    lf.shutdown()

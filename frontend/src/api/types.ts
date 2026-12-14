@@ -70,6 +70,21 @@ export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   citations: Citation[]
-  stats: Record<string, number | string>
+  stats: ChatStats
   created_at: string
+}
+
+/** 一轮检索：自适应补检时会有多轮 */
+export interface RetrievalRound {
+  queries: string[]
+  candidates: number
+  top_score: number | null
+  retrieve_ms: number
+  rerank_ms: number
+}
+
+export interface ChatStats {
+  rounds?: RetrievalRound[]
+  rewritten_query?: string
+  [key: string]: unknown
 }

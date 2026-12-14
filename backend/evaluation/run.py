@@ -7,6 +7,7 @@
     # 2. 评测（检索配置可切换，不用重新入库）
     docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid-rerank
     docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-dense --mode dense --no-rerank
+    docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-no-agentic --no-agentic
     # 3. 汇总所有结果
     docker compose exec backend python -m evaluation.run compare
 
@@ -14,6 +15,7 @@
 - Hit@k：前 k 条检索结果中有标准页（文件名 + 页码都对）的题目比例；Hit@8±1 允许 1 页偏差
   （FinRAGBench 的页码来自截图编号，与 PDF 页码可能差 1 页）
 - MRR：第一条命中结果排名的倒数的平均
+- 补检率：精排分偏低、触发自适应补检（改写 / 拆分问题再检索）的题目比例
 - 答案准确率：裁判模型判 2 分（完全正确）的比例；平均分为 0–2 分
 """
 
@@ -189,7 +191,12 @@ def cmd_run(args) -> None:
     items = load_questions(args.data)
     if args.limit:
         items = items[: args.limit]
-    options = {"mode": args.mode, "rerank": not args.no_rerank, "top_n": args.top_n}
+    options = {
+        "mode": args.mode,
+        "rerank": not args.no_rerank,
+        "top_n": args.top_n,
+        "agentic": False if args.no_agentic else None,
+    }
     rows = []
     for i, item in enumerate(items, start=1):
         search = c.post(
@@ -276,6 +283,7 @@ def summarize(rows: list[dict]) -> dict:
         "mrr": round(sum(1 / r["rank"] for r in rows if r["rank"]) / n, 3),
         "retrieve_ms": avg([r["search_stats"].get("retrieve_ms") for r in rows]),
         "rerank_ms": avg([r["search_stats"].get("rerank_ms") for r in rows]),
+        "refine_rate": round(sum(len(r["search_stats"].get("rounds") or []) > 1 for r in rows) / n, 3),
     }
     judged = [r for r in rows if "judge" in r]
     if judged:
@@ -296,6 +304,7 @@ COLUMNS = [
     ("hit@8", "Hit@8"),
     ("hit@8±1", "Hit@8±1"),
     ("mrr", "MRR"),
+    ("refine_rate", "补检率"),
     ("accuracy", "答案准确率"),
     ("avg_score", "平均分(0-2)"),
     ("citation_hit", "引用命中"),
@@ -406,6 +415,7 @@ def main() -> None:
     p.add_argument("--mode", choices=["hybrid", "dense", "sparse"], default="hybrid")
     p.add_argument("--no-rerank", action="store_true")
     p.add_argument("--top-n", type=int, default=8)
+    p.add_argument("--no-agentic", action="store_true", help="关闭自适应补检（消融对比用）")
     p.add_argument("--no-answer", action="store_true", help="只评检索，不生成答案（零生成成本）")
     p.add_argument("--limit", type=int)
     p.set_defaults(func=cmd_run)

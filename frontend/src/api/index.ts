@@ -48,10 +48,11 @@ export const chatApi = {
 }
 
 export interface AskHandlers {
+  onProgress?: (step: string, message: string) => void
   onCitations?: (citations: Citation[], query: string) => void
   onDelta?: (text: string) => void
   onError?: (message: string) => void
-  onDone?: (messageId: number, stats: Record<string, number | string>) => void
+  onDone?: (messageId: number, stats: ChatMessage['stats']) => void
 }
 
 /** 提问并读取 SSE 流。EventSource 不支持 POST 和自定义请求头，所以用 fetch 手动解析。 */
@@ -88,7 +89,8 @@ export async function ask(conversationId: number, content: string, handlers: Ask
         else if (line.startsWith('data: ')) data += line.slice(6)
       }
       const payload = data ? JSON.parse(data) : {}
-      if (event === 'citations') handlers.onCitations?.(payload.citations, payload.query)
+      if (event === 'progress') handlers.onProgress?.(payload.step, payload.message)
+      else if (event === 'citations') handlers.onCitations?.(payload.citations, payload.query)
       else if (event === 'delta') handlers.onDelta?.(payload.text)
       else if (event === 'error') handlers.onError?.(payload.message)
       else if (event === 'done') handlers.onDone?.(payload.message_id, payload.stats)

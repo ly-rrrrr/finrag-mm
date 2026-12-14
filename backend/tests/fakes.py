@@ -1,6 +1,7 @@
 """测试替身：确定性的 Embedding / Rerank / VLM / 生成，不发真实请求。"""
 
 import hashlib
+import json
 import math
 from types import SimpleNamespace
 
@@ -50,6 +51,8 @@ class FakeLLM:
         self.chat_requests: list[dict] = []
         self.answer_pieces = ["根据资料，", "2024年营业收入为", "3,375亿元[1]。"]
         self.rerank_error: Exception | None = None
+        self.rerank_scale = 1.0  # 调低可模拟"检索没把握"，触发自适应补检
+        self.refine_queries = ["招商银行 不良贷款率", "招商银行 营业收入"]
 
     # —— Worker 侧 ——
     def caption_image(self, image: bytes, mime: str = "image/png", context: str | None = None) -> str:
@@ -68,7 +71,7 @@ class FakeLLM:
         if self.rerank_error:
             raise self.rerank_error
         q = set(query)
-        scored = [(i, len(q & set(d)) / (len(q) or 1)) for i, d in enumerate(documents)]
+        scored = [(i, self.rerank_scale * len(q & set(d)) / (len(q) or 1)) for i, d in enumerate(documents)]
         return sorted(scored, key=lambda x: -x[1])[:top_n]
 
     def async_client(self):
@@ -79,7 +82,13 @@ class FakeLLM:
                 fake.chat_requests.append(kwargs)
                 if kwargs.get("stream"):
                     return _Stream(fake.answer_pieces)
-                msg = SimpleNamespace(content="2024年招商银行的净利润是多少？")
+                prompt = kwargs["messages"][-1]["content"]
+                if "检索查询" in prompt:
+                    msg = SimpleNamespace(
+                        content=json.dumps({"queries": fake.refine_queries}, ensure_ascii=False)
+                    )
+                else:
+                    msg = SimpleNamespace(content="2024年招商银行的净利润是多少？")
                 return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
 
         return SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))

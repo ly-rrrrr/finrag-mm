@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.core.security import hash_password
 from app.db.session import get_async_sessionmaker
 from app.models import User
+from app.services import tracing
 
 
 async def ensure_admin() -> None:
@@ -34,7 +35,9 @@ async def lifespan(_: FastAPI):
     settings = get_settings()
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     await ensure_admin()
+    tracing.client()
     yield
+    tracing.shutdown()
 
 
 def create_app() -> FastAPI:

@@ -40,7 +40,7 @@ def row(rank, rank_tol1, score=None, lang="zh"):
         "rank": rank,
         "rank_tol1": rank_tol1,
         "lang": lang,
-        "search_stats": {"retrieve_ms": 100, "rerank_ms": 50},
+        "search_stats": {"retrieve_ms": 100, "rerank_ms": 50, "rounds": [{}] * (2 if rank is None else 1)},
     }
     if score is not None:
         r.update(judge={"score": score}, citation_hit=score > 0, answer_stats={"total_ms": 2000})
@@ -59,6 +59,7 @@ def test_summarize_metrics():
     assert s["avg_score"] == 1.25
     assert s["citation_hit"] == 0.75
     assert s["retrieve_ms"] == 100
+    assert s["refine_rate"] == 0.5
     assert summarize([]) == {}
 
 

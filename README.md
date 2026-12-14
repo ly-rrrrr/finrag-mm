@@ -38,13 +38,28 @@ flowchart LR
 
 ### 问答链路
 
+问答流程是一张 LangGraph 状态图（`app/services/rag_graph.py`）：
+
 ```
-（多轮时）问题改写 → 稠密 + 稀疏召回 → RRF 融合 → Rerank 精排 → 父块回填 → 流式生成（SSE）
+START → rewrite → retrieve → grade ─┬─ 精排分够高 ──────────────→ generate → END
+                     ▲              └─ 精排最高分 < 阈值 → refine ┐
+                     └────────────── 原问题 + 子查询多路召回 ◄────┘
 ```
+
+- **rewrite**：多轮对话时把最新问题改写成可独立检索的问题；单轮直接跳过，不调用模型。
+- **retrieve**：稠密 + 稀疏召回 → Qdrant RRF 融合 → Rerank 精排 → 父块回填。
+- **grade**：不调用模型，只看精排最高分（`AGENTIC_MIN_SCORE`）。简单问题一轮结束，额外开销只花在检索没把握的问题上。
+- **refine**：让模型把问题拆分 / 改写成 1–3 个检索查询（拆开对比项、补全公司和年份、换成财报术语），与原问题多路召回、按名次交替合并，**仍以原问题精排**，避免子查询把结果带偏。最多补检 `AGENTIC_MAX_ROUNDS` 轮。
+- **generate**：拼上下文、流式生成；各节点通过 LangGraph custom stream 推送 `progress` / `citations` / `delta`，由 API 转成 SSE。
+- `/search` 接口和离线评测用的是同一张图（去掉 generate），评测的就是线上链路。
 
 - 回答中用 `[1]` `[2]` 标注来源，前端点击即可查看原文（高亮命中的子块、显示文件名、页码、章节）。
 - Rerank 服务不可用时自动退化为 RRF 排序，问答不中断。
-- 每条回答记录检索、重排、首字、总耗时和 token 用量。
+- 每条回答记录检索轮次、每轮查询与最高分、检索 / 重排 / 首字 / 总耗时和 token 用量。
+
+### 链路追踪（Langfuse，可选）
+
+在 `.env` 填入 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 即开启，不填则完全不加载。每次问答是一条 trace（按对话聚合成 session），图里每个节点是一个 span，生成和 Embedding 调用通过 Langfuse 的 OpenAI 封装自动记录模型、token 和耗时，并挂在所在节点下。处理个人文档时可设 `LANGFUSE_CAPTURE_CONTENT=false`，只上报结构、耗时和 token，不上报问题、资料和回答原文。
 
 - **API 与入库解耦**：上传只负责落盘、按内容 sha256 去重、创建任务；解析等重活在 Worker 里跑，API 始终秒回。
 - **入库流水线**按阶段执行（校验 → 解析 → 切块 → 向量化 → 写索引），每个阶段带权重，前端看到的是统一的 0–100% 进度和当前阶段。
@@ -61,7 +76,8 @@ flowchart LR
 | 向量库 | Qdrant | 原生混合检索（dense + sparse + RRF）、payload 过滤、多向量（为视觉检索预留） |
 | 文档解析 | PyMuPDF4LLM + Docling 按页路由 | 年报里大部分是纯文字页，PyMuPDF4LLM 每页 < 0.5 秒；表格、扫描、多栏页交给版面与表格识别更准的 Docling（CPU 每页约 2 秒），慢的解析只花在需要的页上。模型本地离线加载 |
 | 模型 | 生成 deepseek-v4-flash、VLM qwen3.5-35b-a3b、Embedding jina-embeddings-v3、Rerank gte-rerank-v2 | 通过 OpenAI 兼容网关调用，按性价比选择，全部可在 `.env` 中替换 |
-| 编排与观测（M3） | LangGraph + Langfuse | 多步 / 自适应检索流程；每次问答的检索、重排、生成耗时与成本可追踪 |
+| 编排 | LangGraph | 问答是带条件分支和循环的多步流程（按精排分决定是否改写补检），用状态图表达比手写 if/while 清楚，节点可单测、可流式输出 |
+| 观测 | Langfuse（OpenTelemetry） | 开源、可自托管；每次问答的节点耗时、模型 token 与成本可追踪；支持只上报元数据保护隐私 |
 | 前端 | Vue 3 + TypeScript + Vite + Element Plus + Pinia | 组合式 API + 类型检查；管理后台类组件齐全 |
 | 工程化 | uv、ruff、pytest、GitHub Actions、Docker Compose | 依赖锁定、统一格式、一键启动 |
 
@@ -163,7 +179,7 @@ backend/
     db/             数据库会话
     models/         ORM 模型
     ingest/         文档解析、父子块切分
-    services/       模型客户端、稀疏向量、Qdrant 封装、检索、问答、文件存储
+    services/       模型客户端、稀疏向量、Qdrant 封装、检索、问答图（LangGraph）、链路追踪、文件存储
     worker/         Celery 应用、流水线框架与各入库阶段
   evaluation/       评测集生成（prepare）与评测、对比报告（run）
   alembic/          数据库迁移
@@ -190,6 +206,7 @@ docker compose exec backend python -m evaluation.run ingest --kb eval-fast --par
 docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid-rerank
 docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid --no-rerank
 docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-dense --mode dense --no-rerank
+docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-no-agentic --no-agentic
 docker compose exec backend python -m evaluation.run run --kb eval-fast --tag fast-hybrid-rerank
 
 # 3. 汇总：生成 data/eval/results/compare.md
@@ -201,6 +218,7 @@ docker compose exec backend python -m evaluation.run compare
 | Hit@1 / 3 / 8 | 前 k 条检索结果中包含标准页（文件 + 页码）的题目比例 |
 | Hit@8±1 | 允许 1 页偏差（FinRAGBench 的页码来自截图编号，个别与 PDF 页码差 1） |
 | MRR | 首个命中结果排名倒数的平均 |
+| 补检率 | 精排分偏低、触发自适应补检的题目比例 |
 | 答案准确率 / 平均分 | 裁判模型（`JUDGE_MODEL`）对照参考答案打 0 / 1 / 2 分，准确率为 2 分占比 |
 | 引用命中 | 回答附带的引用里是否包含标准页 |
 | 检索 / 重排 / 首字 / 总耗时 | 毫秒，取 20 题平均 |
@@ -211,7 +229,7 @@ docker compose exec backend python -m evaluation.run compare
 
 - [x] **M1 骨架**：认证、知识库与文档管理、可取消的异步入库任务、前端管理页、CI、Docker Compose
 - [x] **M2 完整可用版**：多格式解析、图片过滤与描述缓存、父子块、混合检索 + Rerank、流式问答带引用、问答页
-- [ ] **M3 优化与评测**：视觉检索（页面截图多向量）、MinerU 接入与解析器对比、LangGraph 自适应检索、Langfuse 追踪；在 ViDoRe V3 金融子集 + FinRAGBench-V 中文子集（约 20 题）上量化各项改动
+- [ ] **M3 优化与评测**（已完成：20 题评测与消融开关、LangGraph 自适应检索、Langfuse 追踪）：视觉检索（页面截图多向量）、MinerU 接入与解析器对比、LangGraph 自适应检索、Langfuse 追踪；在 ViDoRe V3 金融子集 + FinRAGBench-V 中文子集（约 20 题）上量化各项改动
 
 ## 数据与隐私
 

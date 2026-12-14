@@ -1,5 +1,9 @@
-"""检索：稠密 + 稀疏混合召回（Qdrant RRF）→ Rerank 精排 → 父块回填。"""
+"""检索：稠密 + 稀疏混合召回（Qdrant RRF）→ Rerank 精排 → 父块回填。
 
+支持多查询召回：改写出的子查询各自召回，候选按名次交替合并去重，再统一用原问题精排。
+"""
+
+import asyncio
 import time
 from dataclasses import asdict, dataclass
 
@@ -34,6 +38,23 @@ class Hit:
         return asdict(self)
 
 
+async def _recall(kb_id: int, query: str, mode: str, limit: int) -> list:
+    dense = await llm.aembed_query(query) if mode != "sparse" else None
+    sparse_vec = sparse.query_vector(query) if mode != "dense" else ([], [])
+    return await run_in_threadpool(vector_store.hybrid_search, kb_id, dense, sparse_vec, limit, limit)
+
+
+def _interleave(results: list[list], limit: int) -> list:
+    """多路召回结果按名次交替合并：每路的第 1 名优先，再第 2 名……同一个点只保留一次。"""
+    merged, seen = [], set()
+    for rank in range(max((len(r) for r in results), default=0)):
+        for points in results:
+            if rank < len(points) and points[rank].id not in seen:
+                seen.add(points[rank].id)
+                merged.append(points[rank])
+    return merged[:limit]
+
+
 async def retrieve(
     db: AsyncSession,
     kb_id: int,
@@ -41,23 +62,23 @@ async def retrieve(
     top_n: int | None = None,
     mode: str = "hybrid",
     rerank: bool = True,
+    extra_queries: list[str] | None = None,
 ) -> tuple[list[Hit], dict]:
-    """mode: hybrid（稠密 + 稀疏 RRF）| dense | sparse；rerank=False 时直接取融合排序的前 top_n（消融实验用）。"""
+    """mode: hybrid（稠密 + 稀疏 RRF）| dense | sparse；rerank=False 时直接取融合排序的前 top_n（消融实验用）。
+
+    extra_queries：额外的检索查询（改写 / 拆分出的子问题），与 query 一起召回，精排仍以 query 为准。
+    """
     settings = get_settings()
     top_n = top_n or settings.rerank_top_n
     stats: dict = {"mode": mode, "rerank": rerank}
+    queries = [query, *[q for q in extra_queries or [] if q and q != query]]
+    if len(queries) > 1:
+        stats["queries"] = queries
 
     t0 = time.perf_counter()
-    dense = await llm.aembed_query(query) if mode != "sparse" else None
-    sparse_vec = sparse.query_vector(query) if mode != "dense" else ([], [])
-    points = await run_in_threadpool(
-        vector_store.hybrid_search,
-        kb_id,
-        dense,
-        sparse_vec,
-        settings.retrieve_candidates,
-        settings.retrieve_candidates,
-    )
+    limit = settings.retrieve_candidates
+    results = await asyncio.gather(*(_recall(kb_id, q, mode, limit) for q in queries))
+    points = _interleave(list(results), limit * 2 if len(queries) > 1 else limit)
     stats["retrieve_ms"] = round((time.perf_counter() - t0) * 1000)
     stats["candidates"] = len(points)
     if not points:

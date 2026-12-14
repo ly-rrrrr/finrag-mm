@@ -80,6 +80,17 @@ class Settings(BaseSettings):
     rerank_top_n: int = 8
     max_context_chars: int = 12000
     history_turns: int = 3
+    # 自适应检索（LangGraph）：精排最高分低于阈值时，让大模型改写 / 拆分问题再检索，最多补检 agentic_max_rounds 轮
+    agentic_retrieval: bool = True
+    agentic_min_score: float = 0.3
+    agentic_max_rounds: int = 1
+
+    # —— 链路追踪（Langfuse，可选）——
+    # 填了公钥和私钥才开启；LANGFUSE_CAPTURE_CONTENT=false 时只上报耗时、token 和结构，不上报问题、文档和回答原文
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    langfuse_capture_content: bool = True
 
     # Celery
     celery_task_always_eager: bool = False

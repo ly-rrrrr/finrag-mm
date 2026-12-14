@@ -94,6 +94,7 @@ class RetrievalOptions(BaseModel):
     mode: Literal["hybrid", "dense", "sparse"] = "hybrid"
     rerank: bool = True
     top_n: int | None = Field(default=None, ge=1, le=50)
+    agentic: bool | None = None  # 自适应补检；None 表示用服务端配置 AGENTIC_RETRIEVAL
 
 
 class AskRequest(BaseModel):
