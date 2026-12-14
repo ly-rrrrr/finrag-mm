@@ -64,6 +64,53 @@ POINTS_FIXED = (
     "points 必须逐条对应下面的【验收要点】（人工核对过，不要增删改写），标注是否覆盖，再给出 grade。"
 )
 
+# 忠实度（RAGAS Faithfulness）：回答拆成原子陈述，逐条判断能否从送给生成模型的资料推出。
+# 和"答案正确性"分开看：答错但忠实 = 资料给错 / 读错；答错且不忠实 = 模型编造（幻觉）
+FAITH_PROMPT = """把【回答】拆成独立的事实陈述（每条一个数值、对象或结论；"根据资料""请确认"之类的套话、对问题的复述不算），
+逐条判断它能否从【参考资料】直接得出或经简单计算得出。资料里没有、或与资料矛盾的，supported 为 false。
+回答只说"资料中没有找到"、没有任何事实陈述时，statements 为空数组。
+只输出 JSON：{{"statements": [{{"text": "陈述", "supported": true}}]}}
+
+【参考资料】
+{contexts}
+
+【回答】
+{answer}"""
+FAITH_CONTEXT_CHARS = 16000
+
+
+def faithfulness(answer: str, contexts: str) -> dict:
+    from app.services import llm
+
+    resp = llm.sync_client().chat.completions.create(
+        model=get_settings().judge_model,
+        messages=[{"role": "user", "content": FAITH_PROMPT.format(contexts=contexts, answer=answer)}],
+        temperature=0,
+        max_tokens=1500,
+    )
+    text = resp.choices[0].message.content or ""
+    m = re.search(r"\{.*\}", text, re.S)
+    try:
+        items = (
+            [x for x in json.loads(m.group(0)).get("statements") or [] if isinstance(x, dict)] if m else []
+        )
+    except (ValueError, TypeError):
+        return {"score": None, "error": f"无法解析：{text[:100]}"}
+    if not items:
+        return {"score": None, "statements": 0}  # 没有事实陈述（如"没找到"），不计入平均
+    bad = [str(x.get("text", ""))[:120] for x in items if x.get("supported") is not True]
+    return {"score": round(1 - len(bad) / len(items), 3), "statements": len(items), "unsupported": bad}
+
+
+def format_contexts(citations: list[dict]) -> str:
+    """按送给生成模型时的样子拼参考资料（父块上下文，含回看原图的补充），截断到裁判能吃下的长度。"""
+    parts = [
+        f"[{c.get('index', i)}] {c.get('filename', '')} 第{c.get('page_start')}页\n{c.get('context') or c.get('content', '')}"
+        for i, c in enumerate(citations, 1)
+    ]
+    return "\n\n".join(parts)[:FAITH_CONTEXT_CHARS]
+
+
 # 验收要点：每题一次性生成、人工核对后固定下来，裁判只逐条打勾。
 # 依据 RubricBench（2026）：人工核对过的逐题评分点比裁判临场自拟的要点与人工判断一致率高 20+ 个百分点
 KEYPOINT_PROMPT = """为下面这道 RAG 评测题写"验收要点"：判断一个回答是否正确时必须逐条核对的点。
@@ -313,11 +360,14 @@ def cmd_run(args) -> None:
             answer = "".join(d["text"] for e, d in events if e == "delta")
             done = next((d for e, d in events if e == "done"), {})
             citations = next((d["citations"] for e, d in events if e == "citations"), [])
+            contexts = format_contexts(citations)
             row.update(
                 answer=answer,
                 answer_stats={k: v for k, v in done.get("stats", {}).items() if k != "recall"},
                 citation_hit=first_hit_rank(citations, item, tolerance=1) is not None,
                 judge=judge(item["question"], item["answer"], answer, key_points=item.get("key_points")),
+                contexts=contexts,
+                faithfulness=faithfulness(answer, contexts) if answer.strip() else {"score": None},
             )
             c.delete(f"/conversations/{conv['id']}")
         rows.append(row)
@@ -344,6 +394,13 @@ def cmd_run(args) -> None:
     (RESULTS / f"{stem}.md").write_text(render_report(result), encoding="utf-8")
     print(f"\n报告：{RESULTS / (stem + '.md')}")
     print(render_summary_table([result]))
+
+
+def _avg_faith(rows: list[dict]) -> float | None:
+    vals = [
+        r["faithfulness"]["score"] for r in rows if (r.get("faithfulness") or {}).get("score") is not None
+    ]
+    return round(statistics.mean(vals), 3) if vals else None
 
 
 def _grade_rates(judged: list[dict]) -> dict:
@@ -394,6 +451,7 @@ def summarize(rows: list[dict]) -> dict:
             avg_score=round(statistics.mean(r["judge"]["score"] for r in judged), 2),
             citation_hit=round(sum(r["citation_hit"] for r in judged) / len(judged), 3),
             **_grade_rates(judged),
+            faithfulness=_avg_faith(judged),
             first_token_ms=avg([r["answer_stats"].get("first_token_ms") for r in judged]),
             total_ms=avg([r["answer_stats"].get("total_ms") for r in judged]),
             completion_tokens=avg([r["answer_stats"].get("completion_tokens") for r in judged]),
@@ -410,6 +468,7 @@ COLUMNS = [
     ("refine_rate", "补检率"),
     ("accuracy", "答案准确率"),
     ("avg_score", "平均分(0-2)"),
+    ("faithfulness", "忠实度"),
     ("hallucination", "答错率"),
     ("missing", "未答率"),
     ("truthfulness", "CRAG得分"),
@@ -480,6 +539,15 @@ def _pages(item: dict) -> str:
     return f"{pages[0]}" if len(pages) == 1 or pages[0] == pages[-1] else f"{pages[0]}-{pages[-1]}"
 
 
+def _faith_line(r: dict) -> list[str]:
+    f = r.get("faithfulness")
+    if not f or f.get("score") is None:
+        return []
+    bad = f.get("unsupported") or []
+    tail = f"；资料里找不到依据的陈述：{'；'.join(bad[:3])}" if bad else ""
+    return [f"- **忠实度**：{f['score']:.0%}（{f.get('statements')} 条陈述）{tail}"]
+
+
 def render_details(rows: list[dict]) -> list[str]:
     """每题完整展示：问题、参考答案、系统回答、裁判投票与理由、标准页与检索命中页。"""
     out: list[str] = []
@@ -503,6 +571,7 @@ def render_details(rows: list[dict]) -> list[str]:
             f"- **得分**：{j.get('score', '-')}"
             + (f" {GRADE_LABEL.get(j['grade'], j['grade'])}" if j.get("grade") else "")
             + (f"（投票 {votes}）" if votes else ""),
+            *_faith_line(r),
             f"- **检索**：标准页 {Path(str(gold.get('file', ''))).stem[:30]} 第 {gold_pages} 页，"
             f"命中排名 {r.get('rank') or '未命中'}"
             + (f"（±1 页：{r.get('rank_tol1')}）" if r.get("rank_tol1") else "")
@@ -609,6 +678,10 @@ def cmd_rejudge(args) -> None:
             continue
         changed = 0
         for r in rows:
+            if r.get("contexts") and (args.force or "faithfulness" not in r):
+                r["faithfulness"] = (
+                    faithfulness(r["answer"], r["contexts"]) if r["answer"].strip() else {"score": None}
+                )
             old = r["judge"]["score"]
             r["judge"] = judge(r["question"], r["reference"], r["answer"], key_points=points.get(r["id"]))
             changed += old != r["judge"]["score"]

@@ -228,3 +228,37 @@ def test_judge_uses_fixed_key_points_when_reviewed(monkeypatch):
     assert "【验收要点】\n1. 中信银行\n2. 9.34%" in prompts[0] and "不要增删" in prompts[0]
     run.judge("q", "ref", "ans", votes=1)
     assert "【验收要点】" not in prompts[1]
+
+
+def test_faithfulness_counts_unsupported_statements(monkeypatch):
+    from types import SimpleNamespace
+
+    from evaluation import run
+
+    def reply(text):
+        msg = SimpleNamespace(content=text)
+        return SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **kw: SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+                )
+            )
+        )
+
+    out_json = '{"statements": [{"text": "招商银行增长 8.92%", "supported": false}, {"text": "农业银行 6.58%", "supported": true}]}'
+    monkeypatch.setattr("app.services.llm.sync_client", lambda: reply(out_json))
+    f = run.faithfulness("答", "资料")
+    assert f["score"] == 0.5 and f["unsupported"] == ["招商银行增长 8.92%"]
+    monkeypatch.setattr("app.services.llm.sync_client", lambda: reply('{"statements": []}'))
+    assert run.faithfulness("资料中没有找到", "资料")["score"] is None
+
+    ctx = run.format_contexts([{"index": 1, "filename": "a.pdf", "page_start": 3, "context": "父块内容"}])
+    assert ctx.startswith("[1] a.pdf 第3页\n父块内容")
+
+    base = {"rank": 1, "rank_tol1": 1, "search_stats": {}, "citation_hit": True, "answer_stats": {}}
+    rows = [
+        {**base, "judge": {"score": 2}, "faithfulness": {"score": 1.0}},
+        {**base, "judge": {"score": 0}, "faithfulness": {"score": 0.5}},
+        {**base, "judge": {"score": 0}, "faithfulness": {"score": None}},
+    ]
+    assert run.summarize(rows)["faithfulness"] == 0.75
