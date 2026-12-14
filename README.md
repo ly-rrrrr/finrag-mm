@@ -118,8 +118,8 @@ macOS / Linux 用 `./start.sh`（`./start.sh build` 重新构建），停止用 
 | 服务 | 地址 |
 | --- | --- |
 | 前端 | http://localhost:8080 |
-| API 文档 | http://localhost:8000/docs |
-| 健康检查 | http://localhost:8000/api/health |
+| API 文档 | http://localhost:8001/docs |
+| 健康检查 | http://localhost:8001/api/health |
 | Qdrant 控制台 | http://localhost:6333/dashboard |
 
 ## 本地开发

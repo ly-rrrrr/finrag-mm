@@ -22,6 +22,10 @@ if %tries% geq 60 goto docker_timeout
 goto wait_docker
 
 :docker_ready
+rem 后端在宿主机上的端口：默认 8001（8000 常被 Xshell 等软件的端口转发占用），可在 .env 里写 BACKEND_PORT=xxxx
+set BACKEND_PORT=8001
+for /f "tokens=2 delims==" %%p in ('findstr /b /c:"BACKEND_PORT=" .env 2^>nul') do set BACKEND_PORT=%%p
+
 rem MinerU 本地解析服务（PDF_PARSER=mineru 时使用）。装在 data\mineru-venv，没装就跳过
 if not exist "data\mineru-venv\Scripts\mineru-api.exe" goto mineru_done
 set CODE=
@@ -51,7 +55,7 @@ set /a tries=0
 :wait_api
 timeout /t 2 /nobreak >nul
 set CODE=
-for /f %%c in ('curl.exe -s -o nul -w "%%{http_code}" http://localhost:8000/api/health') do set CODE=%%c
+for /f %%c in ('curl.exe -s -o nul -w "%%{http_code}" http://localhost:%BACKEND_PORT%/api/health') do set CODE=%%c
 if "%CODE%"=="200" goto api_ready
 set /a tries+=1
 if %tries% geq 60 goto api_timeout
@@ -61,7 +65,7 @@ goto wait_api
 echo.
 echo  FinRAG-MM 已启动
 echo    页面：    http://localhost:8080
-echo    接口文档：http://localhost:8000/docs
+echo    接口文档：http://localhost:%BACKEND_PORT%/docs
 if exist "data\mineru-venv\Scripts\mineru-api.exe" echo    MinerU：  http://localhost:8010/docs （最小化窗口 mineru-api）
 echo    查看日志：logs.bat
 echo    停止服务：stop.bat

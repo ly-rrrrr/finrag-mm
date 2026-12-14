@@ -10,6 +10,6 @@ export default defineConfig({
   },
   server: {
     // 开发时把 /api 转发到本机后端，和生产环境 Nginx 同源反代保持一致
-    proxy: { '/api': { target: process.env.VITE_API_TARGET ?? 'http://localhost:8000', changeOrigin: true } },
+    proxy: { '/api': { target: process.env.VITE_API_TARGET ?? 'http://localhost:8001', changeOrigin: true } },
   },
 })

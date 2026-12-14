@@ -60,7 +60,7 @@ services:
       # 评测数据与结果（python -m evaluation.run 读写这里）
       - ./data/eval:/data/eval
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${BACKEND_PORT:-8001}:8000"  # 宿主机端口可在 .env 用 BACKEND_PORT 改
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
