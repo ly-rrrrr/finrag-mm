@@ -7,8 +7,9 @@
     # 2. 评测（检索配置可切换，不用重新入库）
     docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid-rerank
     docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-dense --mode dense --no-rerank
-    docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-no-agentic --no-agentic
-    # 3. 汇总所有结果
+    docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-agentic --agentic
+    # 3. 汇总所有结果（裁判规则升级后先用 rejudge 给旧结果重新打分）
+    docker compose exec backend python -m evaluation.run rejudge
     docker compose exec backend python -m evaluation.run compare
 
 指标：
@@ -16,7 +17,7 @@
   （FinRAGBench 的页码来自截图编号，与 PDF 页码可能差 1 页）
 - MRR：第一条命中结果排名的倒数的平均
 - 补检率：精排分偏低、触发自适应补检（改写 / 拆分问题再检索）的题目比例
-- 答案准确率：裁判模型判 2 分（完全正确）的比例；平均分为 0–2 分
+- 答案准确率：裁判模型判 2 分（完全正确）的比例；平均分为 0–2 分。裁判每题投票 3 次取中位数
 """
 
 import argparse
@@ -39,7 +40,7 @@ JUDGE_PROMPT = """你是严格的问答评测员。请根据【参考答案】�
 评分标准：
 - 2 分：关键事实和数值与参考答案一致（允许四舍五入、等价的单位换算和表述差异；额外的正确信息不扣分）
 - 1 分：部分正确（遗漏要点，或数值有小偏差）
-- 0 分：错误、答非所问，或回答"资料中没有找到"
+- 0 分：错误、答非所问；或结论是"资料中没有找到 / 无法计算 / 无法确定"——即使附带了部分相关数据，也给 0 分
 只输出 JSON：{{"score": 0 或 1 或 2, "reason": "一句话理由"}}
 
 【问题】{question}
@@ -161,18 +162,16 @@ def parse_sse(text: str) -> list[tuple[str, dict]]:
     return events
 
 
-def judge(question: str, reference: str, answer: str) -> dict:
+JUDGE_VOTES = 3
+
+
+def _judge_once(prompt: str, temperature: float) -> dict:
     from app.services import llm
 
     resp = llm.sync_client().chat.completions.create(
         model=get_settings().judge_model,
-        messages=[
-            {
-                "role": "user",
-                "content": JUDGE_PROMPT.format(question=question, reference=reference, answer=answer),
-            }
-        ],
-        temperature=0,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=temperature,
         max_tokens=300,
     )
     text = resp.choices[0].message.content or ""
@@ -182,6 +181,17 @@ def judge(question: str, reference: str, answer: str) -> dict:
         return {"score": int(data.get("score", 0)), "reason": str(data.get("reason", ""))[:200]}
     except (ValueError, TypeError):
         return {"score": 0, "reason": f"裁判输出无法解析：{text[:100]}"}
+
+
+def judge(question: str, reference: str, answer: str, votes: int = JUDGE_VOTES) -> dict:
+    """裁判投票取中位数。单次打分在 20 题上会有 1–2 题的波动（同样"资料中没有找到"的回答一次 0 分一次 2 分），
+    对 20 题来说就是 ±10% 的准确率，足以淹没真实改进；投 3 票取中位数把这部分噪声压下去。"""
+    prompt = JUDGE_PROMPT.format(question=question, reference=reference, answer=answer)
+    results = [_judge_once(prompt, 0 if i == 0 else 0.7) for i in range(votes)]
+    scores = sorted(r["score"] for r in results)
+    median = scores[len(scores) // 2]
+    chosen = next(r for r in results if r["score"] == median)
+    return {"score": median, "reason": chosen["reason"], "votes": [r["score"] for r in results]}
 
 
 def cmd_run(args) -> None:
@@ -196,7 +206,7 @@ def cmd_run(args) -> None:
         "mode": args.mode,
         "rerank": not args.no_rerank,
         "top_n": args.top_n,
-        "agentic": False if args.no_agentic else None,
+        "agentic": args.agentic,
     }
     rows = []
     for i, item in enumerate(items, start=1):
@@ -248,6 +258,7 @@ def cmd_run(args) -> None:
         "kb_config": kb.get("config", {}),
         "options": options,
         "time": datetime.now().isoformat(timespec="seconds"),
+        "judge_version": JUDGE_VERSION,
         "summary": summarize(rows),
         "by_lang": {lang: summarize([r for r in rows if r["lang"] == lang]) for lang in ("en", "zh")},
         "rows": rows,
@@ -386,17 +397,53 @@ def render_group_table(results: list[dict]) -> list[str]:
     return lines
 
 
+JUDGE_VERSION = 2  # 2：三票取中位数，"无法回答"一律 0 分
+
+
+def cmd_rejudge(args) -> None:
+    """用当前裁判重新给已有结果打分（不重新检索和生成），让不同时间跑的配置用同一把尺子比较。"""
+    files = [
+        f
+        for f in sorted(RESULTS.glob("*.json"))
+        if not f.name.startswith(("ingest_", "route_audit"))
+        and (not args.tags or json.loads(f.read_text(encoding="utf-8"))["tag"] in args.tags)
+    ]
+    for f in files:
+        result = json.loads(f.read_text(encoding="utf-8"))
+        rows = [r for r in result["rows"] if "answer" in r]
+        if not rows or (result.get("judge_version") == JUDGE_VERSION and not args.force):
+            continue
+        changed = 0
+        for r in rows:
+            old = r["judge"]["score"]
+            r["judge"] = judge(r["question"], r["reference"], r["answer"])
+            changed += old != r["judge"]["score"]
+        result["judge_version"] = JUDGE_VERSION
+        result["summary"] = summarize(result["rows"])
+        result["by_lang"] = {
+            lang: summarize([r for r in result["rows"] if r["lang"] == lang]) for lang in ("en", "zh")
+        }
+        f.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        f.with_suffix(".md").write_text(render_report(result), encoding="utf-8")
+        print(
+            f"{result['tag']}：{len(rows)} 题重新打分，{changed} 题分数变化，准确率 {_fmt(result['summary'].get('accuracy'))}"
+        )
+
+
 def cmd_compare(args) -> None:
     results = [
         json.loads(p.read_text(encoding="utf-8"))
         for p in sorted(RESULTS.glob("*.json"))
-        if not p.name.startswith("ingest_")
+        if not p.name.startswith(("ingest_", "route_audit"))
     ]
     if not results:
         raise SystemExit("还没有评测结果")
     latest: dict[str, dict] = {}
     for r in results:
         latest[r["tag"]] = r  # 同一配置只保留最近一次
+    for r in latest.values():
+        if r["summary"].get("accuracy") is not None and r.get("judge_version") != JUDGE_VERSION:
+            r["tag"] += "（旧裁判，先运行 rejudge）"
     table = render_summary_table(list(latest.values()))
     lines = ["# 评测对比", "", table, "", *render_group_table(list(latest.values())), ""]
     ingests = sorted(RESULTS.glob("ingest_*.json"))
@@ -436,10 +483,21 @@ def main() -> None:
     p.add_argument("--mode", choices=["hybrid", "dense", "sparse"], default="hybrid")
     p.add_argument("--no-rerank", action="store_true")
     p.add_argument("--top-n", type=int, default=8)
-    p.add_argument("--no-agentic", action="store_true", help="关闭自适应补检（消融对比用）")
+    agentic = p.add_mutually_exclusive_group()
+    agentic.add_argument(
+        "--agentic", dest="agentic", action="store_const", const=True, help="打开自适应补检（消融对比用）"
+    )
+    agentic.add_argument(
+        "--no-agentic", dest="agentic", action="store_const", const=False, help="关闭自适应补检"
+    )
     p.add_argument("--no-answer", action="store_true", help="只评检索，不生成答案（零生成成本）")
     p.add_argument("--limit", type=int)
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("rejudge", help="用当前裁判重新给已有结果打分（不重新检索和生成）")
+    p.add_argument("tags", nargs="*", help="只处理这些配置；不填则处理全部")
+    p.add_argument("--force", action="store_true", help="已经是当前裁判版本的也重新打分")
+    p.set_defaults(func=cmd_rejudge)
 
     p = sub.add_parser("compare", help="汇总所有评测结果")
     p.set_defaults(func=cmd_compare)

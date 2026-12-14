@@ -79,3 +79,31 @@ def test_ingest_totals_ignores_missing_values():
     assert t["pages"] == 15
     assert t["pages_docling"] == 3
     assert t["total_sec"] == 7.5
+
+
+def test_judge_takes_median_of_votes(monkeypatch):
+    from evaluation import run
+
+    scores = iter([2, 0, 0])
+    monkeypatch.setattr(run, "_judge_once", lambda prompt, t: {"score": next(scores), "reason": "r"})
+    assert run.judge("q", "ref", "ans") == {"score": 0, "reason": "r", "votes": [2, 0, 0]}
+
+
+def test_rejudge_rescores_saved_answers(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from evaluation import run
+
+    monkeypatch.setattr(run, "RESULTS", tmp_path)
+    monkeypatch.setattr(run, "judge", lambda q, ref, ans: {"score": 2, "reason": "ok"})
+    rows = [
+        {**row(1, 1, 0), "id": "a", "question": "q", "reference": "r", "answer": "x", "category": "Table-x"},
+    ]
+    result = {"tag": "old", "kb": "k", "kb_config": {}, "options": {}, "time": "t", "rows": rows}
+    result.update(summary=summarize(rows), by_lang={})
+    (tmp_path / "20261214-0000_old.json").write_text(json.dumps(result), encoding="utf-8")
+    run.cmd_rejudge(SimpleNamespace(tags=[], force=False))
+    saved = json.loads((tmp_path / "20261214-0000_old.json").read_text(encoding="utf-8"))
+    assert saved["judge_version"] == run.JUDGE_VERSION
+    assert saved["summary"]["accuracy"] == 1.0
+    assert (tmp_path / "20261214-0000_old.md").exists()

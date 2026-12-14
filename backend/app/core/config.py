@@ -92,8 +92,10 @@ class Settings(BaseSettings):
     rerank_top_n: int = 8
     max_context_chars: int = 12000
     history_turns: int = 3
-    # 自适应检索（LangGraph）：精排最高分低于阈值时，让大模型改写 / 拆分问题再检索，最多补检 agentic_max_rounds 轮
-    agentic_retrieval: bool = True
+    # 自适应检索（LangGraph）：精排最高分低于阈值时，让大模型改写 / 拆分问题再检索，最多补检 agentic_max_rounds 轮。
+    # 默认关闭：20 题评测里触发了 35%，没有一题因此多命中，却给这些题多花 5–10 秒（漏检主要因为表格 / 图表内容
+    # 没解析进库，而不是问法不对）。保留开关，换了数据集可以再评
+    agentic_retrieval: bool = False
     agentic_min_score: float = 0.3
     agentic_max_rounds: int = 1
 

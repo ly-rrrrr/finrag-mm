@@ -52,6 +52,7 @@ START → rewrite → retrieve → grade ─┬─ 精排分够高 ────�
 - **refine**：让模型把问题拆分 / 改写成 1–3 个检索查询（拆开对比项、补全公司和年份、换成财报术语），与原问题多路召回、按名次交替合并，**仍以原问题精排**，避免子查询把结果带偏。最多补检 `AGENTIC_MAX_ROUNDS` 轮。
 - **generate**：拼上下文、流式生成；各节点通过 LangGraph custom stream 推送 `progress` / `citations` / `delta`，由 API 转成 SSE。
 - `/search` 接口和离线评测用的是同一张图（去掉 generate），评测的就是线上链路。
+- 补检默认关闭（`AGENTIC_RETRIEVAL=false`）：20 题评测里 35% 的题触发补检，命中率没有提升，每题多花 5–10 秒。图结构保留，换数据集后可用 `--agentic` 重新评估。
 
 - 回答中用 `[1]` `[2]` 标注来源，前端点击即可查看原文（高亮命中的子块、显示文件名、页码、章节）。
 - Rerank 服务不可用时自动退化为 RRF 排序，问答不中断。
@@ -206,10 +207,11 @@ docker compose exec backend python -m evaluation.run ingest --kb eval-fast --par
 docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid-rerank
 docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid --no-rerank
 docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-dense --mode dense --no-rerank
-docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-no-agentic --no-agentic
+docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-agentic --agentic   # 自适应补检默认关闭
 docker compose exec backend python -m evaluation.run run --kb eval-fast --tag fast-hybrid-rerank
 
-# 3. 汇总：生成 data/eval/results/compare.md
+# 3. 汇总：生成 data/eval/results/compare.md（裁判规则升级后先 rejudge 给旧结果重新打分）
+docker compose exec backend python -m evaluation.run rejudge
 docker compose exec backend python -m evaluation.run compare
 ```
 

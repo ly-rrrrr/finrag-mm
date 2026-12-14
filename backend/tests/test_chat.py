@@ -147,6 +147,28 @@ async def test_ask_accepts_retrieval_options(auth_client, kb_with_doc):
 # —— 自适应检索（LangGraph）——
 
 
+@pytest.fixture
+def agentic(monkeypatch):
+    """自适应补检默认关闭（评测显示在本评测集上没有带来命中提升），这些用例显式打开。"""
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "agentic_retrieval", True)
+
+
+async def test_agentic_off_by_default(auth_client, kb_with_doc, fake_llm):
+    fake_llm.rerank_scale = 0.1
+    body = (
+        await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/search", json={"query": "不良率怎么样"})
+    ).json()
+    assert len(body["stats"]["rounds"]) == 1
+    body = (
+        await auth_client.post(
+            f"/api/knowledge-bases/{kb_with_doc}/search", json={"query": "不良率怎么样", "agentic": True}
+        )
+    ).json()
+    assert len(body["stats"]["rounds"]) == 2  # 请求里可以单独打开
+
+
 async def test_confident_retrieval_takes_one_round(auth_client, kb_with_doc, fake_llm):
     body = (
         await auth_client.post(
@@ -157,6 +179,7 @@ async def test_confident_retrieval_takes_one_round(auth_client, kb_with_doc, fak
     assert not fake_llm.chat_requests  # 一轮检索不调用生成模型
 
 
+@pytest.mark.usefixtures("agentic")
 async def test_low_confidence_triggers_refine_and_multi_query(auth_client, kb_with_doc, fake_llm):
     fake_llm.rerank_scale = 0.1  # 精排分整体压低，低于 AGENTIC_MIN_SCORE
     conv = (await auth_client.post(f"/api/knowledge-bases/{kb_with_doc}/conversations", json={})).json()
@@ -173,6 +196,7 @@ async def test_low_confidence_triggers_refine_and_multi_query(auth_client, kb_wi
     assert [e for e, _ in events if e != "progress"][-1] == "done"
 
 
+@pytest.mark.usefixtures("agentic")
 @pytest.mark.parametrize("options", [{"agentic": False}, {"rerank": False}])
 async def test_refine_skipped_when_disabled_or_scores_unreliable(auth_client, kb_with_doc, fake_llm, options):
     fake_llm.rerank_scale = 0.1
@@ -185,6 +209,7 @@ async def test_refine_skipped_when_disabled_or_scores_unreliable(auth_client, kb
     assert not fake_llm.chat_requests
 
 
+@pytest.mark.usefixtures("agentic")
 async def test_refine_without_new_queries_answers_with_existing_hits(auth_client, kb_with_doc, fake_llm):
     fake_llm.rerank_scale = 0.1
     fake_llm.refine_queries = ["不良率怎么样"]  # 与原问题相同，没有新查询
@@ -197,6 +222,7 @@ async def test_refine_without_new_queries_answers_with_existing_hits(auth_client
 # —— 链路追踪（Langfuse）——
 
 
+@pytest.mark.usefixtures("agentic")
 @pytest.mark.parametrize("capture_content", [True, False])
 async def test_langfuse_traces_graph_nodes(auth_client, kb_with_doc, fake_llm, monkeypatch, capture_content):
     from langfuse import Langfuse
