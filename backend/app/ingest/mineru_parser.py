@@ -128,6 +128,34 @@ def _table_markdown(content: str) -> str:
     return content
 
 
+# 一个数：可带千分位（逗号或空格，如"1 356 212.53"）、小数、百分号、括号负数
+_NUMBER = re.compile(r"\(?-?\d{1,3}(?:[, ]\d{3})*(?:\.\d+)?%?\)?|\(?-?\d+(?:\.\d+)?%?\)?")
+
+
+_DATE = re.compile(r"^\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?$")
+
+
+def broken_table(markdown: str) -> bool:
+    """表格结构是否被识别坏了：一整列 / 一整行的数字挤进了同一个单元格。
+
+    典型情况是扫描件或文字层乱码走 OCR 时，表格线没识别出来，某一列塞进"48,124 41,751 40,801 ……"，
+    数字和行名、列名都对不上。这种表与其给大模型错位的数据，不如把截图交给 VLM 重新转写。
+    """
+    jammed = 0
+    for line in markdown.splitlines():
+        if not line.startswith("|") or set(line) <= set("|-: "):
+            continue
+        for cell in line.strip("|").split("|"):
+            cell = cell.strip()
+            if not cell or _DATE.match(cell) or _NUMBER.sub("", cell).strip():
+                continue  # 只看纯数字的格子；"2023年12月31日""附表10"这类带文字的不算
+            n = len(_NUMBER.findall(cell))
+            if n >= 5:
+                return True
+            jammed += n >= 3
+    return jammed >= 2
+
+
 def _annotations(block: dict, key: str) -> str:
     return " ".join(
         " ".join(str(a.get("content", "")).split()) for a in block.get(key) or [] if a.get("content")
@@ -192,6 +220,10 @@ def zip_to_blocks(data: bytes, stats: dict | None = None) -> tuple[list[Block], 
                     caption = " ".join(
                         x for x in (_annotations(b, "captions"), _annotations(b, "footnotes")) if x
                     )
+                    image = read_image(b.get("image_source")) if not table or broken_table(table) else None
+                    if table and image:  # 结构识别坏了：改用截图交给 VLM 转写
+                        stats["tables_broken"] = stats.get("tables_broken", 0) + 1
+                        table = ""
                     if b.get("continues_prev") and last_table is not None and table:
                         _append_continued(last_table, table)
                         stats["tables_continued"] = stats.get("tables_continued", 0) + 1
@@ -200,7 +232,7 @@ def zip_to_blocks(data: bytes, stats: dict | None = None) -> tuple[list[Block], 
                         last_table = Block("table", table, page_no, caption=caption)
                         blocks.append(last_table)
                         stats["mineru_tables"] = stats.get("mineru_tables", 0) + 1
-                    elif image := read_image(b.get("image_source")):  # 表格结构没识别出来：当图片交给 VLM
+                    elif image:  # 表格结构没识别出来：当图片交给 VLM
                         w, h = _image_size(image)
                         blocks.append(
                             Block("image", "", page_no, image=_ref(image, w, h, b), caption=caption)

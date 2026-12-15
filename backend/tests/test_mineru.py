@@ -120,6 +120,47 @@ def test_zip_to_blocks_maps_structure_captions_and_continued_tables():
     assert stats["tables_continued"] == 1
 
 
+def test_broken_table_detection():
+    from app.ingest.mineru_parser import broken_table
+
+    good = "| 项目 | 第一季度 | 第四季度 |\n|---|---|---|\n| 个人存款 | 1 356 212.53 | 359 022.53 |\n| 变动 | (5.98%) | 4.25% |"
+    assert not broken_table(good)  # 空格千分位不算多个数
+    assert not broken_table(
+        "| 日期 | 2023年12月31日 | 2024-09-26 |\n|---|---|---|\n| 附表10 | 2024-09-26 | 2024-09-27 |"
+    )
+    jammed = (
+        "| 项目 | 工商银行 | 建设银行 |\n|---|---|---|\n"
+        "| 总资本净额 |  | 48,124 41,751 40,801 35,054 12,193 |\n| 变动 |  | 2.24% 3.84% 6.58% |"
+    )
+    assert broken_table(jammed)
+
+
+def test_broken_table_goes_to_vlm_as_image():
+    content = {
+        "pages": [
+            {
+                "page_idx": 0,
+                "blocks": [
+                    {
+                        "type": "table",
+                        "content": "| 项目 | A | B |\n|---|---|---|\n| 总资本净额 |  | 48,124 41,751 40,801 35,054 12,193 |",
+                        "image_source": "images/t1.png",
+                        "captions": [{"content": "表 3 总资本净额"}],
+                    }
+                ],
+            }
+        ]
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("structured_content.json", json.dumps(content, ensure_ascii=False))
+        z.writestr("images/t1.png", _png())
+    stats: dict = {}
+    blocks, _ = zip_to_blocks(buf.getvalue(), stats)
+    assert [b.kind for b in blocks] == ["image"]
+    assert blocks[0].caption == "表 3 总资本净额" and stats["tables_broken"] == 1
+
+
 def test_mineru_client_protocol(tmp_path, monkeypatch):
     pdf = tmp_path / "a.pdf"
     pdf.write_bytes(b"%PDF-1.4 test")
@@ -229,6 +270,29 @@ def test_chunks_bind_table_and_image_with_title_and_notes():
     assert table.endswith("注：期末余额不含减值准备。")
     assert children[2].content.startswith("图 3 不良贷款率 资料来源：公司公告\n[图片]")
     assert "合同资产" not in children[0].content and "注：" not in children[3].content
+
+
+def test_table_title_survives_parent_boundary_and_reaches_parent():
+    """报告里十几张同结构的表只有表名不同：表名分成几行、又刚好落在父块边界上时，也要和表格在一起。"""
+    table = "|项目|第一季度|第四季度|\n|---|---|---|\n|个人存款|352,897.78|359,022.53|"
+    blocks = [
+        Block("heading", "附录", 1, level=1),
+        Block("text", "上一张表的说明。" * 30, 1),
+        Block("text", "附表10 2016年中资大型银行资产负债表", 2),
+        Block("text", "（季末余额）", 2),
+        Block("text", "单位：亿元", 2),
+        Block("table", table, 2),
+        Block("text", "注：数据来源于人民银行。", 2),
+    ]
+    parents = build_chunks(blocks, parent_chars=260, child_chars=400, overlap=0)
+    owner = next(p for p in parents if any(c.source_type == "table" for c in p.children))
+    child = next(c for c in owner.children if c.source_type == "table")
+    assert child.content.startswith("附表10 2016年中资大型银行资产负债表 （季末余额） 单位：亿元\n|项目|")
+    assert child.content.endswith("注：数据来源于人民银行。")
+    assert owner.content.startswith("附表10 2016年中资大型银行资产负债表")  # 交给大模型的父块里也有表名
+    assert not any(
+        c.content.startswith("附表10") for p in parents for c in p.children if c.source_type == "text"
+    )
 
 
 def test_split_table_pieces_all_carry_title():

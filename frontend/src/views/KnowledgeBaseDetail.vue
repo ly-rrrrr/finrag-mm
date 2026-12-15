@@ -57,6 +57,7 @@ const STAT_LABEL: [string, string][] = [
   ['blocks', '内容块'],
   ['tables', '表格'],
   ['tables_continued', '跨页续表（已拼接）'],
+  ['tables_broken', '结构识别坏的表（改用 VLM 看截图）'],
   ['mineru_images', 'MinerU 裁出的图表'],
   ['images_found', '图片出现次数'],
   ['images_repeated', '重复出现（跳过）'],

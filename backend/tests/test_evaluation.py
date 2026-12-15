@@ -284,3 +284,47 @@ def test_run_parser_accepts_every_option_cmd_run_reads():
     assert args.rerank_model == "qwen3-reranker-8b" and args.no_dedupe and args.candidates == 50
     defaults = build_parser().parse_args(["run", "--kb", "k", "--tag", "t"])
     assert defaults.rerank_model is None and not defaults.no_dedupe
+
+
+def test_reference_fixes_pin_key_points():
+    from evaluation.run import fix_references
+
+    items = [
+        {
+            "id": "finrag-2021-03-23__苏州科达科技股份有限公司__603660__苏州科达__2020年__年度报告_153.png-1",
+            "answer": "旧答案",
+            "key_points": ["资产合计 28,767,316.75 元", "净额 8,226,057.78 元"],
+        },
+        {"id": "vidore-280", "answer": "No, Bank of America did not report material changes."},
+    ]
+    assert fix_references(items) == 4
+    assert len(items[0]["key_points"]) == 1 and "其一即可" in items[0]["key_points"][0]
+    assert items[1]["key_points"] and "OCC" in items[1]["answer"]
+    assert fix_references(items) == 0  # 幂等
+
+
+def test_answer_language_hint_and_sources_carry_table_summary():
+    from app.services.rag_graph import answer_language_hint, format_sources
+    from app.services.retrieval import Hit
+
+    assert (
+        answer_language_hint("How does Bank of America focus on human capital?").strip()
+        == "Answer in English."
+    )
+    assert answer_language_hint("工商银行 2023 年 AAA 评级占比") == ""
+    hit = Hit(
+        1,
+        2,
+        3,
+        "稳定报告.pdf",
+        "附录",
+        "table",
+        13,
+        13,
+        "子块",
+        "|项目|第四季度|",
+        0.9,
+        summary="附表10 2016年中资大型银行资产负债表",
+    )
+    text = format_sources([hit])
+    assert "（说明：附表10 2016年中资大型银行资产负债表）\n|项目|第四季度|" in text

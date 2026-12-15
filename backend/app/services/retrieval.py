@@ -34,6 +34,7 @@ class Hit:
     context: str
     score: float
     image_sha256: str | None = None
+    summary: str | None = None  # 入库时 LLM 给父块写的说明（这是哪张表、什么口径），生成时一起给大模型
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -169,6 +170,7 @@ async def retrieve(
                 context=parent.content if parent else chunk.content,
                 score=round(score, 4),
                 image_sha256=chunk.image_sha256,
+                summary=(parent.context if parent else chunk.context) or None,
             )
         )
     return hits, stats

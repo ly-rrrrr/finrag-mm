@@ -57,6 +57,13 @@ REFINE_PROMPT = """用下面的问题在金融文档库里检索，结果相关�
 {seen}"""
 
 
+def answer_language_hint(question: str) -> str:
+    """系统提示词是中文，模型容易一律用中文回答；英文问题在用户消息末尾再明确要求一次（放在最后，最不容易被忽略）。"""
+    letters = sum(c.isascii() and c.isalpha() for c in question)
+    cjk = sum("\u4e00" <= c <= "\u9fff" for c in question)
+    return "\n\nAnswer in English." if letters > 0 and cjk == 0 else ""
+
+
 class RAGState(TypedDict, total=False):
     kb_id: int
     question: str
@@ -86,7 +93,8 @@ def format_sources(hits: list[Hit]) -> str:
                 f" 第{h.page_start}页" if h.page_start == h.page_end else f" 第{h.page_start}-{h.page_end}页"
             )
         heading = f" · {h.heading}" if h.heading else ""
-        parts.append(f"[{i}] 《{h.filename}》{pages}{heading}\n{h.context}")
+        summary = f"（说明：{h.summary}）\n" if h.summary else ""
+        parts.append(f"[{i}] 《{h.filename}》{pages}{heading}\n{summary}{h.context}")
     return "\n\n".join(parts)
 
 
@@ -271,7 +279,13 @@ async def generate(state: RAGState) -> dict:
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages += [{"role": m["role"], "content": m["content"]} for m in state.get("history") or []]
     sources = format_sources(hits) if hits else "（没有检索到相关资料）"
-    messages.append({"role": "user", "content": f"参考资料：\n{sources}\n\n问题：{state['question']}"})
+    question = state["question"]
+    messages.append(
+        {
+            "role": "user",
+            "content": f"参考资料：\n{sources}\n\n问题：{question}{answer_language_hint(question)}",
+        }
+    )
 
     started = state.get("started_at") or time.perf_counter()
     t_gen = time.perf_counter()

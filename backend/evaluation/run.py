@@ -105,7 +105,9 @@ def faithfulness(answer: str, contexts: str) -> dict:
 def format_contexts(citations: list[dict]) -> str:
     """按送给生成模型时的样子拼参考资料（父块上下文，含回看原图的补充），截断到裁判能吃下的长度。"""
     parts = [
-        f"[{c.get('index', i)}] {c.get('filename', '')} 第{c.get('page_start')}页\n{c.get('context') or c.get('content', '')}"
+        f"[{c.get('index', i)}] {c.get('filename', '')} 第{c.get('page_start')}页\n"
+        + (f"（说明：{c['summary']}）\n" if c.get("summary") else "")
+        + (c.get("context") or c.get("content", ""))
         for i, c in enumerate(citations, 1)
     ]
     return "\n\n".join(parts)[:FAITH_CONTEXT_CHARS]
@@ -625,7 +627,8 @@ def render_group_table(results: list[dict]) -> list[str]:
 # 2：三票取中位数，"无法回答"一律 0 分；3：拆要点逐条核对；4：计算过程和分项不算要点；
 # 5：参照 SimpleQA / CRAG 的四分类（correct / partial / incorrect / missing），统计答错率和 CRAG 得分
 # 6：有人工核对过的验收要点时，裁判按固定要点逐条打勾
-JUDGE_VERSION = 6
+# 7：苏州科达、vidore-280 改用固定的验收要点（regold 写入）
+JUDGE_VERSION = 7
 
 
 def cmd_keypoints(args) -> None:
@@ -713,6 +716,10 @@ REFERENCE_FIXES = {
         "原参考答案算式自相矛盾（算出来是 8,153,385.34，写的是 352,492.45，且漏了其他应收款）。",
         "28,767,316.75 元（外币货币性资产折算人民币合计）或 8,226,057.78 元（扣除外币负债后的净额），"
         "题意有歧义，答出其一即可。",
+        # 模型生成的要点把两个口径拆成了两条必答项，这里固定成一条
+        [
+            "期末外币余额折算人民币为 28,767,316.75 元（资产合计）或 8,226,057.78 元（扣除负债后的净额），答出其一即可"
+        ],
     ),
     "德勤：中国银行业2024年上半年发展回顾与展望报告_58.png-2": (
         "表 3 中兴业银行总资本净额增长 7.99%，最高的是中信银行 9.34%。",
@@ -726,17 +733,30 @@ REFERENCE_FIXES = {
         "原答案「人寿保险」指图例中的「人保寿险」，不是中国人寿（中国人寿峰值在 2022 年）。",
         "人保寿险：图中只有它的银保新单保费增速在 2021 年处于各年最高点。",
     ),
+    "vidore-280": (
+        "原答案只回答了内部控制；第 175 页同时披露了 2024 年 12 月 OCC 对 BANA 的同意令等法律事项，"
+        "回答提到它不算错。",
+        "No material changes to internal control over financial reporting were reported in Q4 2024. "
+        "Legal and regulatory matters (e.g., the December 2024 OCC consent order regarding BSA/AML compliance) "
+        "are disclosed separately; mentioning them is consistent with the filing.",
+        ["Bank of America reported no material changes to its internal control over financial reporting"],
+    ),
 }
 
 
 def fix_references(items: list[dict]) -> int:
     changed = 0
     for it in items:
-        for key, (note, answer) in REFERENCE_FIXES.items():
-            if (it["id"] == key or it["id"].endswith(key)) and it["answer"] != answer:
+        for key, (note, answer, *points) in REFERENCE_FIXES.items():
+            if not (it["id"] == key or it["id"].endswith(key)):
+                continue
+            if it["answer"] != answer:
                 it.setdefault("answer_original", it["answer"])
                 it["answer"], it["fix_note"] = answer, note
                 it.pop("key_points", None)  # 参考答案变了，验收要点要重新生成
+                changed += 1
+            if points and it.get("key_points") != points[0]:
+                it["key_points"] = points[0]  # 人工固定的验收要点
                 changed += 1
     return changed
 

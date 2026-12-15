@@ -39,9 +39,18 @@ class _Unit:
     page: int | None
     caption: str = ""
     image_sha256: str | None = None
+    note: str = ""  # 紧跟在表格 / 图片后面的"注：/ 资料来源："
+
+    def render(self) -> str:
+        """交给大模型的完整内容：标题 / 单位 + 正文 + 注释。父块用它拼接，表名不会和表格分开。"""
+        return "\n".join(x for x in (self.caption, self.text, self.note) if x)
 
 
 _LEAD_MAX_CHARS = 120  # 表格前面多短的一行文字算"表名 / 单位"
+_LEAD_MAX_UNITS = 3  # 最多往前吸收几行（如"附表10 xx资产负债表" + "（季末余额）" + "单位：亿元"）
+_LEAD_TOTAL_CHARS = 200
+_EXTRA_LEAD_CHARS = 80  # 再往前的行要更短、且不像正文句子（不以句号结尾）才算表名的一部分
+_LINE_END = ("。", "！", "？", "；", ".", "!", "?")
 _NOTE = re.compile(r"^\s*(注[:：\s\d]|备注|资料来源|数据来源|来源[:：]|Source|Note)", re.I)
 
 
@@ -124,37 +133,50 @@ def _sections(blocks: list[Block]) -> list[tuple[str, list[_Unit]]]:
     return sections
 
 
-def _lead_text(unit: _Unit, buffer: list[_Unit]) -> str:
-    """表格 / 图片的标题：解析器识别出的 caption，加上紧挨在前面、同一页的一行短文字（如"单位：元"）。
+def _merge_caption(lead: str, caption: str) -> str:
+    if not caption or lead in caption:
+        return caption or lead
+    if caption in lead:
+        return lead
+    return f"{lead} {caption}"
 
-    那行短文字从正文缓冲里拿走，避免它单独成块、和表格分开被检索。
+
+def _attach_captions(units: list[_Unit]) -> list[_Unit]:
+    """在分父块之前，把表格 / 图片的表名、单位、注释并进它自己。
+
+    表名：紧挨在前面、同一页的几行短文字（如"附表10 2016年中资大型银行资产负债表""单位：亿元"）；
+    注释：紧跟在后面的"注：/ 资料来源："段落。先绑定再分组，父块的边界就不会把表名和表格切开——
+    报告里常有十几张结构完全相同、只有表名不同的表，丢了表名大模型就分不清是哪一张。
     """
-    caption = unit.caption
-    if not (buffer and buffer[-1].page == unit.page and len(buffer[-1].text) <= _LEAD_MAX_CHARS):
-        return caption
-    prev = buffer.pop().text
-    if not caption or prev in caption:
-        return caption or prev
-    if caption in prev:
-        return prev
-    return f"{prev} {caption}"
-
-
-def _note_text(group: list[_Unit], idx: int, skip: set[int]) -> str:
-    """紧跟在表格 / 图片后面的"注：/ 资料来源："段落并进同一块。"""
-    nxt = idx + 1
-    if nxt >= len(group):
-        return ""
-    text = group[nxt].text
-    if (
-        group[nxt].kind == "text"
-        and _NOTE.match(text)
-        and len(text) <= 300
-        and text not in group[idx].caption
-    ):
-        skip.add(nxt)
-        return text
-    return ""
+    out: list[_Unit] = []
+    for u in units:
+        if u.kind == "text" and out and out[-1].kind != "text" and not out[-1].note:
+            prev = out[-1]
+            if _NOTE.match(u.text) and len(u.text) <= 300 and u.text not in prev.caption:
+                prev.note = u.text
+                continue
+        if u.kind in ("table", "image"):
+            leads: list[str] = []
+            total = 0
+            while (
+                out
+                and len(leads) < _LEAD_MAX_UNITS
+                and out[-1].kind == "text"
+                and out[-1].page == u.page
+                and len(out[-1].text) <= _LEAD_MAX_CHARS
+                and total + len(out[-1].text) <= _LEAD_TOTAL_CHARS
+                and not _NOTE.match(out[-1].text)
+                and (
+                    not leads
+                    or (len(out[-1].text) <= _EXTRA_LEAD_CHARS and not out[-1].text.endswith(_LINE_END))
+                )
+            ):
+                total += len(out[-1].text)
+                leads.insert(0, out.pop().text)
+            if leads:
+                u.caption = _merge_caption(" ".join(leads), u.caption)
+        out.append(u)
+    return out
 
 
 def build_chunks(
@@ -162,23 +184,25 @@ def build_chunks(
 ) -> list[ParentChunk]:
     parents: list[ParentChunk] = []
     for heading, units in _sections(blocks):
+        units = _attach_captions(units)
         # 1) 按长度把章节内容分组成父块（不跨章节）
         groups: list[list[_Unit]] = []
         current: list[_Unit] = []
         size = 0
         for u in units:
-            if current and size + len(u.text) > parent_chars:
+            n = len(u.render())
+            if current and size + n > parent_chars:
                 groups.append(current)
                 current, size = [], 0
             current.append(u)
-            size += len(u.text)
+            size += n
         if current:
             groups.append(current)
 
         # 2) 每个父块内切子块；连续的正文段落先合并再切，避免碎片
         for group in groups:
             start, end = _pages(group)
-            parent = ParentChunk(heading, "\n\n".join(u.text for u in group), start, end)
+            parent = ParentChunk(heading, "\n\n".join(u.render() for u in group), start, end)
             buffer: list[_Unit] = []
 
             def flush_text(parent: ParentChunk = parent, buffer: list[_Unit] = buffer) -> None:
@@ -189,19 +213,14 @@ def build_chunks(
                     parent.children.append(ChildChunk(piece, "text", s, e))
                 buffer.clear()
 
-            skip: set[int] = set()
-            for idx, u in enumerate(group):
-                if idx in skip:
-                    continue
+            for u in group:
                 if u.kind == "text":
                     buffer.append(u)
                     continue
-                lead = _lead_text(u, buffer)
-                note = _note_text(group, idx, skip)
                 flush_text()
                 pieces = split_table(u.text, child_chars * 2) if u.kind == "table" else [u.text]
                 for piece in pieces:
-                    content = "\n".join(x for x in (lead, piece, note) if x)
+                    content = "\n".join(x for x in (u.caption, piece, u.note) if x)
                     parent.children.append(ChildChunk(content, u.kind, u.page, u.page, u.image_sha256))
             flush_text()
             parents.append(parent)
