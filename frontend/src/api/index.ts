@@ -25,7 +25,10 @@ export const kbApi = {
   get: (id: number) => http.get<KnowledgeBase>(`/knowledge-bases/${id}`).then((r) => r.data),
   create: (body: { name: string; description?: string }) =>
     http.post<KnowledgeBase>('/knowledge-bases', body).then((r) => r.data),
-  update: (id: number, body: { name?: string; description?: string }) =>
+  update: (
+    id: number,
+    body: { name?: string; description?: string; config?: Record<string, unknown> },
+  ) =>
     http.patch<KnowledgeBase>(`/knowledge-bases/${id}`, body).then((r) => r.data),
   remove: (id: number) => http.delete(`/knowledge-bases/${id}`),
 }

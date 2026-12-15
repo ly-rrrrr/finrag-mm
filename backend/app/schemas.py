@@ -30,6 +30,8 @@ class KnowledgeBaseCreate(BaseModel):
 class KnowledgeBaseUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = None
+    # 与已有配置合并；值为 null 的键删除（恢复默认）。检索相关：top_n（精排后返回几条）、candidates（召回候选数）
+    config: dict | None = None
 
 
 class KnowledgeBaseOut(ORMModel):

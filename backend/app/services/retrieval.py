@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.ingest.chunking import document_title, embedding_text
-from app.models import Chunk, Document
+from app.models import Chunk, Document, KnowledgeBase
 from app.services import llm, sparse, vector_store
 
 
@@ -76,6 +76,19 @@ def _interleave(results: list[list], limit: int) -> list:
     return merged[:limit]
 
 
+async def _kb_config(db: AsyncSession, kb_id: int) -> dict:
+    return (await db.scalar(select(KnowledgeBase.config).where(KnowledgeBase.id == kb_id))) or {}
+
+
+def _int_option(config: dict, key: str, lo: int, hi: int) -> int | None:
+    value = config.get(key)
+    if isinstance(value, int) and not isinstance(value, bool) and lo <= value <= hi:
+        return value
+    if value is not None:
+        logger.warning("知识库配置 {}={!r} 无效（应为 {}–{} 的整数），使用默认值", key, value, lo, hi)
+    return None
+
+
 async def retrieve(
     db: AsyncSession,
     kb_id: int,
@@ -93,8 +106,11 @@ async def retrieve(
     extra_queries：额外的检索查询（改写 / 拆分出的子问题），与 query 一起召回，精排仍以 query 为准。
     """
     settings = get_settings()
-    top_n = top_n or settings.rerank_top_n
-    stats: dict = {"mode": mode, "rerank": rerank}
+    kb_config = await _kb_config(db, kb_id)
+    # 优先级：请求参数 > 知识库配置 > 环境变量（RERANK_TOP_N / RETRIEVE_CANDIDATES）
+    top_n = top_n or _int_option(kb_config, "top_n", 1, 50) or settings.rerank_top_n
+    candidates = candidates or _int_option(kb_config, "candidates", 1, 200)
+    stats: dict = {"mode": mode, "rerank": rerank, "top_n": top_n}
     if rerank:
         stats["rerank_model"] = rerank_model or settings.rerank_model  # 评测报告里核对实际用的模型
     queries = [query, *[q for q in extra_queries or [] if q and q != query]]

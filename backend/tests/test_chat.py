@@ -321,3 +321,22 @@ async def test_search_passes_rerank_model_and_rejects_unknown_options(auth_clien
     assert fake_llm.rerank_models[-1] == "qwen3-reranker-8b"
     # 拼错 / 不支持的参数不能被悄悄忽略
     assert (await auth_client.post(url, json={"query": "营业收入", "rerank_modle": "x"})).status_code == 422
+
+
+async def test_top_n_from_request_kb_config_or_env(auth_client, kb_with_doc):
+    url = f"/api/knowledge-bases/{kb_with_doc}/search"
+    default = (await auth_client.post(url, json={"query": "营业收入 不良贷款率"})).json()
+    assert default["stats"]["top_n"] == 8
+
+    await auth_client.patch(f"/api/knowledge-bases/{kb_with_doc}", json={"config": {"candidates": 20}})
+    resp = await auth_client.patch(f"/api/knowledge-bases/{kb_with_doc}", json={"config": {"top_n": 1}})
+    config = resp.json()["config"]
+    assert config["top_n"] == 1 and config["candidates"] == 20  # 合并，不覆盖其他键
+    by_kb = (await auth_client.post(url, json={"query": "营业收入 不良贷款率"})).json()
+    assert by_kb["stats"]["top_n"] == 1 and len(by_kb["hits"]) == 1
+
+    by_request = (await auth_client.post(url, json={"query": "营业收入 不良贷款率", "top_n": 2})).json()
+    assert by_request["stats"]["top_n"] == 2
+
+    reset = await auth_client.patch(f"/api/knowledge-bases/{kb_with_doc}", json={"config": {"top_n": None}})
+    assert "top_n" not in reset.json()["config"]

@@ -55,7 +55,11 @@ async def get_kb(kb_id: int, db: DB, user: CurrentUser) -> KnowledgeBaseOut:
 @router.patch("/{kb_id}", response_model=KnowledgeBaseOut)
 async def update_kb(kb_id: int, body: KnowledgeBaseUpdate, db: DB, user: CurrentUser) -> KnowledgeBaseOut:
     kb = await get_owned_kb(db, kb_id, user)
-    for key, value in body.model_dump(exclude_unset=True).items():
+    changes = body.model_dump(exclude_unset=True)
+    if (patch := changes.pop("config", None)) is not None:
+        config = {**(kb.config or {}), **patch}
+        kb.config = {k: v for k, v in config.items() if v is not None}
+    for key, value in changes.items():
         setattr(kb, key, value)
     await db.commit()
     await db.refresh(kb)

@@ -14,6 +14,19 @@ const loading = ref(false)
 const uploadPercent = ref<number | null>(null)
 const chunkDoc = ref<KbDocument | null>(null)
 const chunkVisible = ref(false)
+// 检索设置：精排后交给生成模型的条数（不填 = 用服务端 RERANK_TOP_N，默认 8）
+const topN = ref<number | undefined>()
+const savingTopN = ref(false)
+async function saveTopN() {
+  savingTopN.value = true
+  try {
+    kb.value = await kbApi.update(props.id, { config: { top_n: topN.value ?? null } })
+    ElMessage.success(topN.value ? `问答时取前 ${topN.value} 条资料` : '已恢复默认条数')
+  } finally {
+    savingTopN.value = false
+  }
+}
+
 function showChunks(doc: KbDocument) {
   chunkDoc.value = doc
   chunkVisible.value = true
@@ -144,6 +157,8 @@ async function load(silent = false) {
   if (!silent) loading.value = true
   try {
     ;[kb.value, docs.value] = await Promise.all([kbApi.get(props.id), documentApi.list(props.id)])
+    const configured = kb.value?.config?.top_n
+    topN.value = typeof configured === 'number' ? configured : undefined
   } finally {
     loading.value = false
   }
@@ -248,6 +263,17 @@ onBeforeUnmount(stopPolling)
   <el-page-header @back="$router.push('/kbs')">
     <template #content>{{ kb?.name ?? '知识库' }}</template>
     <template #extra>
+      <el-popover placement="bottom-end" :width="280" trigger="click">
+        <template #reference>
+          <el-button>检索设置</el-button>
+        </template>
+        <div class="setting">
+          <span>返回资料条数</span>
+          <el-input-number v-model="topN" :min="1" :max="20" placeholder="默认 8" controls-position="right" />
+        </div>
+        <div class="hint">精排后交给模型的条数。条数少更省 token、干扰更少，条数多更不容易漏。留空用默认值。</div>
+        <el-button type="primary" size="small" :loading="savingTopN" @click="saveTopN">保存</el-button>
+      </el-popover>
       <el-button type="primary" @click="$router.push(`/kbs/${id}/chat`)">进入问答</el-button>
     </template>
   </el-page-header>
@@ -352,6 +378,14 @@ onBeforeUnmount(stopPolling)
 }
 .uploader {
   margin: 16px 0;
+}
+.setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.setting + .hint {
+  margin-bottom: 10px;
 }
 .hint {
   margin-top: 6px;
