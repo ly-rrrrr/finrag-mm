@@ -174,8 +174,9 @@ def cmd_ingest(args) -> None:
     for pdf in sorted((args.data / "docs").glob("*.pdf")):
         if pdf.name in existing:
             d = existing[pdf.name]
-            if d["latest_job"] and d["latest_job"]["status"] in ("failed", "cancelled"):
-                c.post(f"/documents/{d['id']}/reingest").raise_for_status()  # 上次失败的自动重新入库
+            if args.reingest or (d["latest_job"] and d["latest_job"]["status"] in ("failed", "cancelled")):
+                # 上次失败的自动重新入库；--reingest 时全部按新版本增量更新（未变的切片复用向量）
+                c.post(f"/documents/{d['id']}/reingest").raise_for_status()
                 print(f"重新入库 {pdf.name}")
             continue
         with pdf.open("rb") as fh:
@@ -196,7 +197,8 @@ def cmd_ingest(args) -> None:
         time.sleep(5)
     print()
 
-    summary = {"kb": args.kb, "config": config, "documents": []}
+    label = f"{args.kb}（增量更新）" if args.reingest else args.kb
+    summary = {"kb": label, "config": config, "documents": []}
     for d in docs:
         job = d["latest_job"] or {}
         stats = job.get("stats", {})
@@ -208,7 +210,7 @@ def cmd_ingest(args) -> None:
     totals = _ingest_totals(summary["documents"])
     summary["totals"] = totals
     RESULTS.mkdir(parents=True, exist_ok=True)
-    (RESULTS / f"ingest_{args.kb}.json").write_text(
+    (RESULTS / f"ingest_{args.kb}{'-update' if args.reingest else ''}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print("合计：" + "，".join(f"{k} {v}" for k, v in totals.items()))
@@ -226,6 +228,7 @@ def _ingest_totals(docs: list[dict]) -> dict:
         "child_chunks": total("child_chunks"),
         "chunks_reused": total("chunks_reused"),
         "chunks_embedded": total("chunks_embedded"),
+        "context_calls": total("context_calls"),
         "mineru_failed": sum(1 for d in docs if d.get("mineru_error")),
         "parse_sec": total("parse_sec"),
         "caption_sec": total("caption_sec"),
@@ -852,14 +855,15 @@ def cmd_compare(args) -> None:
         lines += [
             "## 入库开销",
             "",
-            "| 知识库 | 页数 | Docling 页 | VLM 调用 | 子块 | 解析s | 图片描述s | 向量化s | 合计s |",
-            "|---|---|---|---|---|---|---|---|---|",
+            "| 知识库 | 页数 | Docling 页 | VLM 调用 | 上下文调用 | 子块 | 复用向量 | 解析s | 图片描述s | 向量化s | 合计s |",
+            "|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for p in ingests:
             t = json.loads(p.read_text(encoding="utf-8"))
             x = t["totals"]
             lines.append(
-                f"| {t['kb']} | {x['pages']:.0f} | {x['pages_docling']:.0f} | {x['vlm_calls']:.0f} | {x['child_chunks']:.0f} | "
+                f"| {t['kb']} | {x['pages']:.0f} | {x['pages_docling']:.0f} | {x['vlm_calls']:.0f} | "
+                f"{x.get('context_calls', 0):.0f} | {x['child_chunks']:.0f} | {x.get('chunks_reused', 0):.0f} | "
                 f"{x['parse_sec']} | {x['caption_sec']} | {x['embed_sec']} | {x['total_sec']} |"
             )
     (RESULTS / "compare.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -876,6 +880,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kb", required=True)
     p.add_argument("--parser", choices=["auto", "fast", "docling", "mineru"], default="auto")
     p.add_argument("--no-vlm", action="store_true")
+    p.add_argument(
+        "--reingest", action="store_true", help="已入库的文档也重新入库（增量更新，代码改了解析/切块后用）"
+    )
     p.set_defaults(func=cmd_ingest)
 
     p = sub.add_parser("run", help="检索 + 问答 + 裁判打分")
