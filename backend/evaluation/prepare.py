@@ -105,6 +105,8 @@ def prepare_vidore(
                 continue
             if {d for d, _ in pages} != {doc_id} or f"vidore-{q['query_id']}" in exclude_ids:
                 continue
+            if _names_other_bank(q["query"], doc_id):  # 数据集标注错误：问 A 银行，标准页却在 B 银行的年报里
+                continue
             candidates.append({"q": q, "pages": sorted({p + 1 for _, p in pages})})  # 页码从 0 开始
 
         src = vidore_dir / "pdfs" / f"{doc_id}.pdf"
@@ -125,6 +127,28 @@ def prepare_vidore(
             for c in picked
         ]
     return items
+
+
+_BANKS = {
+    "bank_of_america": ("bank of america",),
+    "jpmorgan": ("jpmorgan", "jp morgan"),
+    "wells_fargo": ("wells fargo",),
+    "citi": ("citigroup", "citi"),
+    "goldman": ("goldman",),
+    "morgan_stanley": ("morgan stanley",),
+}
+
+
+def _names_other_bank(question: str, doc_id: str) -> bool:
+    text = question.lower().replace("jpmorgan chase", "jpmorgan")
+    for key, names in _BANKS.items():
+        if doc_id.startswith(key):
+            continue
+        if key == "citi" and re.search(r"\bciti(group)?\b", text):
+            return True
+        if key != "citi" and any(n in text for n in names):
+            return True
+    return False
 
 
 def _qtype(q: dict) -> str:
