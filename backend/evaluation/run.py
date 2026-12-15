@@ -339,6 +339,7 @@ def cmd_run(args) -> None:
         "candidates": args.candidates,
         "rerank_model": args.rerank_model,
         "dedupe": False if args.no_dedupe else None,
+        "context_notes": True if args.context_notes else None,
         "agentic": args.agentic,
     }
     rows = []
@@ -896,6 +897,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--rerank-model", default=None, help="精排模型，默认用服务端 RERANK_MODEL")
     p.add_argument("--no-dedupe", action="store_true", help="精排后不按父块去重（消融对比用）")
+    p.add_argument("--context-notes", action="store_true", help="生成时附上入库写的上下文说明（消融对比用）")
     agentic = p.add_mutually_exclusive_group()
     agentic.add_argument(
         "--agentic", dest="agentic", action="store_const", const=True, help="打开自适应补检（消融对比用）"

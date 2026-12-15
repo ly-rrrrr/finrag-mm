@@ -108,6 +108,7 @@ class RetrievalOptions(BaseModel):
     agentic: bool | None = None  # 自适应补检；None 表示用服务端配置 AGENTIC_RETRIEVAL
     rerank_model: str | None = Field(default=None, max_length=100)  # 精排模型；None 用 RERANK_MODEL
     dedupe: bool | None = None  # 精排后按父块去重；None 用 DEDUPE_PARENTS
+    context_notes: bool | None = None  # 生成时附上下文说明；None 用 ANSWER_CONTEXT_NOTES
 
 
 class AskRequest(BaseModel):

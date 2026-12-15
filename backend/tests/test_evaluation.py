@@ -326,5 +326,6 @@ def test_answer_language_hint_and_sources_carry_table_summary():
         0.9,
         summary="附表10 2016年中资大型银行资产负债表",
     )
-    text = format_sources([hit])
+    assert "说明" not in format_sources([hit])  # 默认不给生成模型
+    text = format_sources([hit], notes=True)
     assert "（说明：附表10 2016年中资大型银行资产负债表）\n|项目|第四季度|" in text

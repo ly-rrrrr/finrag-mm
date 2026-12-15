@@ -118,6 +118,9 @@ class Settings(BaseSettings):
     # 问答时回看原图：精排结果里有图表切块时，把原图和问题一起交给 VLM 定向读取，结果拼进上下文。
     # 入库时的图片描述是"通用转写"，问题关心的那个数值可能没写、或读错了系列
     answer_vision_reread: bool = True
+    # 生成时是否把入库时写的上下文说明一起给大模型。默认关：说明是按整个父块写的，父块里有多张表时会以偏概全
+    # （工行题：说明写"本集团"，模型就认定没有"本行"的数据）；Anthropic 的 Contextual Retrieval 也只把它用于检索
+    answer_context_notes: bool = False
     answer_vision_max_images: int = 2
     answer_vision_timeout: float = 30.0
     agentic_retrieval: bool = False

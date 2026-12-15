@@ -84,7 +84,7 @@ def _emit(event: str, data: dict) -> None:
     get_stream_writer()((event, data))
 
 
-def format_sources(hits: list[Hit]) -> str:
+def format_sources(hits: list[Hit], notes: bool = False) -> str:
     parts = []
     for i, h in enumerate(hits, start=1):
         pages = ""
@@ -93,7 +93,7 @@ def format_sources(hits: list[Hit]) -> str:
                 f" 第{h.page_start}页" if h.page_start == h.page_end else f" 第{h.page_start}-{h.page_end}页"
             )
         heading = f" · {h.heading}" if h.heading else ""
-        summary = f"（说明：{h.summary}）\n" if h.summary else ""
+        summary = f"（说明：{h.summary}）\n" if notes and h.summary else ""
         parts.append(f"[{i}] 《{h.filename}》{pages}{heading}\n{summary}{h.context}")
     return "\n\n".join(parts)
 
@@ -278,7 +278,9 @@ async def generate(state: RAGState) -> dict:
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages += [{"role": m["role"], "content": m["content"]} for m in state.get("history") or []]
-    sources = format_sources(hits) if hits else "（没有检索到相关资料）"
+    notes = (state.get("options") or {}).get("context_notes")
+    notes = settings.answer_context_notes if notes is None else notes
+    sources = format_sources(hits, notes) if hits else "（没有检索到相关资料）"
     question = state["question"]
     messages.append(
         {
