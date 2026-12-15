@@ -92,7 +92,12 @@ class MessageOut(ORMModel):
 
 
 class RetrievalOptions(BaseModel):
-    """检索策略，默认即线上配置；评测时用于消融对比。"""
+    """检索策略，默认即线上配置；评测时用于消融对比。
+
+    extra="forbid"：传了不认识的参数直接 422，避免评测以为换了配置、实际被悄悄忽略。
+    """
+
+    model_config = ConfigDict(extra="forbid")
 
     mode: Literal["hybrid", "dense", "sparse"] = "hybrid"
     rerank: bool = True
@@ -101,6 +106,8 @@ class RetrievalOptions(BaseModel):
         default=None, ge=5, le=200
     )  # 精排前召回多少条；None 用 RETRIEVE_CANDIDATES
     agentic: bool | None = None  # 自适应补检；None 表示用服务端配置 AGENTIC_RETRIEVAL
+    rerank_model: str | None = Field(default=None, max_length=100)  # 精排模型；None 用 RERANK_MODEL
+    dedupe: bool | None = None  # 精排后按父块去重；None 用 DEDUPE_PARENTS
 
 
 class AskRequest(BaseModel):

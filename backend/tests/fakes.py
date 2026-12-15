@@ -52,6 +52,7 @@ class FakeLLM:
         self.chat_requests: list[dict] = []
         self.answer_pieces = ["根据资料，", "2024年营业收入为", "3,375亿元[1]。"]
         self.rerank_error: Exception | None = None
+        self.rerank_models: list[str | None] = []
         self.rerank_scale = 1.0  # 调低可模拟"检索没把握"，触发自适应补检
         self.refine_queries = ["招商银行 不良贷款率", "招商银行 营业收入"]
 
@@ -77,6 +78,7 @@ class FakeLLM:
     async def arerank(
         self, query: str, documents: list[str], top_n: int, model: str | None = None
     ) -> list[tuple[int, float]]:
+        self.rerank_models.append(model)
         if self.rerank_error:
             raise self.rerank_error
         q = set(query)

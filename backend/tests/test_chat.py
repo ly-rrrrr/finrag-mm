@@ -312,3 +312,12 @@ async def test_search_keeps_one_child_per_parent(auth_client, kb_with_doc):
         )
     ).json()
     assert len(raw["hits"]) >= len(body["hits"])
+
+
+async def test_search_passes_rerank_model_and_rejects_unknown_options(auth_client, kb_with_doc, fake_llm):
+    url = f"/api/knowledge-bases/{kb_with_doc}/search"
+    resp = await auth_client.post(url, json={"query": "营业收入", "rerank_model": "qwen3-reranker-8b"})
+    assert resp.status_code == 200
+    assert fake_llm.rerank_models[-1] == "qwen3-reranker-8b"
+    # 拼错 / 不支持的参数不能被悄悄忽略
+    assert (await auth_client.post(url, json={"query": "营业收入", "rerank_modle": "x"})).status_code == 422
