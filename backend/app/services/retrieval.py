@@ -95,6 +95,8 @@ async def retrieve(
     settings = get_settings()
     top_n = top_n or settings.rerank_top_n
     stats: dict = {"mode": mode, "rerank": rerank}
+    if rerank:
+        stats["rerank_model"] = rerank_model or settings.rerank_model  # 评测报告里核对实际用的模型
     queries = [query, *[q for q in extra_queries or [] if q and q != query]]
     if len(queries) > 1:
         stats["queries"] = queries
