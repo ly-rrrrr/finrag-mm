@@ -329,3 +329,19 @@ def test_answer_language_hint_and_sources_carry_table_summary():
     assert "说明" not in format_sources([hit])  # 默认不给生成模型
     text = format_sources([hit], notes=True)
     assert "（说明：附表10 2016年中资大型银行资产负债表）\n|项目|第四季度|" in text
+
+
+def test_data_option_works_before_or_after_subcommand():
+    from pathlib import Path
+
+    from evaluation.run import DATA, build_parser, results_dir
+
+    p = build_parser()
+    before = p.parse_args(["--data", "/data/eval/finrag50", "rejudge"])
+    after = p.parse_args(["rejudge", "--data", "/data/eval/finrag50"])
+    default = p.parse_args(["compare"])
+    assert before.data == after.data == Path("/data/eval/finrag50")
+    assert default.data == DATA
+    # 开发集结果沿用 results/，保留集单独一个子目录，两边的 rejudge / compare 互不混淆
+    assert results_dir(DATA) == Path("/data/eval/results")
+    assert results_dir(Path("/data/eval/finrag50")) == Path("/data/eval/results/finrag50")

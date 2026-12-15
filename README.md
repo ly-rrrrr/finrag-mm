@@ -2,7 +2,7 @@
 
 面向金融文档（年报、研报、银行流水、发票）的多模态 RAG 知识库。目标是把"上传 → 解析 → 切块 → 检索 → 问答 → 评测"做成一条可观测、可取消、可复现的完整链路。
 
-> 当前进度：**M2 完整可用版已完成**：上传 → 入库（解析 / 图片描述 / 父子块 / 混合向量）→ 流式问答带引用。M3 做视觉检索、解析器对比、链路追踪与评测。
+> 当前进度：M1 骨架、M2 完整可用版已完成；M3（优化与评测）已完成 MinerU 版面解析、表格/图表专项处理、上下文增强、切片级增量更新、LangGraph 问答图、Langfuse 追踪和可复现评测。在 20 题开发集上，答案准确率从第一版的 50% 提升到 70%（同一裁判重新打分），另有 50 题保留集只用于最终验收，见[评测](#评测)。
 
 ## 架构
 
@@ -14,7 +14,7 @@ flowchart LR
     R --> W[Celery Worker<br/>入库流水线]
     W --> PG
     W --> Q[(Qdrant<br/>稠密 + 稀疏向量)]
-    W -.可选.-> M[本机 MinerU 服务]
+    W -->|PDF| M[本机 MinerU 服务<br/>版面 / 表格 / OCR]
     API -->|混合检索| Q
     API -->|生成 / Rerank| LLM[模型网关<br/>OpenAI 兼容]
     W -->|VLM / Embedding| LLM
@@ -23,18 +23,23 @@ flowchart LR
 ### 入库流水线
 
 ```
-校验 → 解析 → 图片描述 → 切块 → 向量化 → 写索引
+校验 → 解析 → 图片描述 → 切块 → 上下文增强 → 向量化 → 写索引（版本切换）
 ```
 
 | 阶段 | 做什么 | 关键设计 |
 | --- | --- | --- |
-| 解析 | PDF 按页路由：文字页、规整表格、多栏页走 PyMuPDF4LLM；复杂表格（多层表头 / 合并单元格多）、无框线数字报表、扫描页走 Docling；矢量绘制的图表按区域渲染成图片；Word、PPT、Excel、Markdown、图片统一成 Block 序列 | Docling 只转换被路由的页（8 页一批，可取消），出错时这批退回快速解析；保留标题层级，表格转 Markdown，页眉页脚与重复 logo 去掉 |
-| 图片描述 | VLM 把图表 / 表格截图转成文字 | 面积占比 < 4% 或短边 < 80px 的小图直接过滤；按图片 sha256 缓存描述，跨文档复用；线程池并发调用 |
-| 切块 | 结构感知的父子块 | 父块不跨章节（~1800 字）；子块按句切分并整句重叠（~450 字）；表格、图片描述单独成块，长表格按行拆并重复表头 |
+| 解析 | PDF 默认整份交给本机 MinerU（版面分析 + 表格结构 + OCR），把它的结构化输出转成统一的 Block 序列；Word、PPT、Excel、Markdown、图片走各自的解析器 | 表格 HTML 展开合并单元格、多行表头合并成"期末余额·账面余额"式列名、跨页续表拼接；文字层乱码率 ≥ 10%（缺 ToUnicode 的 PDF）时自动改走 OCR；结构检测发现表格被切坏（一个单元格挤了多个数字）时改用截图交给 VLM 转写；MinerU 结果按文件哈希缓存，不可用时退回 PyMuPDF4LLM。另保留 PyMuPDF4LLM / Docling 按页路由（`PDF_PARSER=auto`）作对照 |
+| 图片描述 | VLM 把图表、坏表截图转成文字（转写式提示词：先抄标题和数值，不做推断） | 面积占比 < 4% 或短边 < 80px 的小图直接过滤；按图片 sha256 + 模型 + 提示词版本缓存描述，跨文档复用；线程池并发调用 |
+| 切块 | 结构感知的父子块 | 表格 / 图片前的表名、单位行和后面的注释先绑到表格上再分组，避免"表名在上一块、数字在下一块"；父块不跨章节（~1800 字）；子块按句切分并整句重叠（~450 字）；长表格按行拆并重复表头 |
+| 上下文增强 | 参考 Anthropic Contextual Retrieval：让模型为父块写一两句"这段在讲哪家公司、哪一期、哪张表" | 只拼进子块的检索文本（向量化和精排用），不给生成模型；默认只做含表格的父块（`CHUNK_CONTEXT_SCOPE=tables`，成本约为全量的三分之一）；按内容缓存 |
 | 向量化 | 稠密：jina-embeddings-v3；稀疏：jieba 分词 + BM25 词频 | 稀疏向量的 IDF 由 Qdrant 服务端统计，不用自己维护倒排索引 |
 | 写索引 | 子块写入 Qdrant，父块存 PostgreSQL | 新版本写完后原子切换（见下文增量更新）；失败或取消只清理正在构建的版本 |
 
-每个阶段都会上报进度和耗时，任务详情里能看到"过滤了几张图、复用了几次描述、调用了几次 VLM"等统计，方便量化优化效果。
+- **API 与入库解耦**：上传只负责落盘、按内容 sha256 去重、创建任务；解析等重活在 Celery Worker 里跑，API 始终秒回。
+- **进度与统计**：每个阶段带权重，前端看到统一的 0–100% 进度和当前阶段；任务详情里有"过滤了几张图、复用了几次描述、调用了几次 VLM、几张坏表转写、复用了多少向量"等统计，方便量化优化效果。
+- **协作式取消**：排队中的任务直接撤销；运行中的任务在下一次上报进度时检测到取消标记并退出，只清理正在构建的版本。
+- **每个知识库一个 Qdrant collection**，同时存稠密向量和稀疏向量，由 Qdrant 服务端做 RRF 融合。
+- **切片查看器**：前端可按文档浏览每个父块 / 子块、所在页码、绑定的表名和上下文说明，回答里的引用也能点开看原文。
 
 ### 增量更新（切片级）
 
@@ -56,10 +61,10 @@ START → rewrite → retrieve → grade ─┬─ 精排分够高 ────�
 ```
 
 - **rewrite**：多轮对话时把最新问题改写成可独立检索的问题；单轮直接跳过，不调用模型。
-- **retrieve**：稠密 + 稀疏召回 → Qdrant RRF 融合 → Rerank 精排 → 父块回填。
+- **retrieve**：稠密 + 稀疏各召回 30 条 → Qdrant RRF 融合 → Rerank 精排 → 同一父块只留一个子块（把名额让给其他段落）→ 取前 8 条回填父块。
 - **grade**：不调用模型，只看精排最高分（`AGENTIC_MIN_SCORE`）。简单问题一轮结束，额外开销只花在检索没把握的问题上。
 - **refine**：让模型把问题拆分 / 改写成 1–3 个检索查询（拆开对比项、补全公司和年份、换成财报术语），与原问题多路召回、按名次交替合并，**仍以原问题精排**，避免子查询把结果带偏。最多补检 `AGENTIC_MAX_ROUNDS` 轮。
-- **generate**：拼上下文、流式生成；各节点通过 LangGraph custom stream 推送 `progress` / `citations` / `delta`，由 API 转成 SSE。
+- **generate**：精排结果里有图表切块时，先把原图和问题交给 VLM 定向读取（`ANSWER_VISION_REREAD`，入库时的通用描述可能没写到问题关心的数值），再拼上下文流式生成；英文问题附加"用英文回答"；各节点通过 LangGraph custom stream 推送 `progress` / `citations` / `delta`，由 API 转成 SSE。
 - `/search` 接口和离线评测用的是同一张图（去掉 generate），评测的就是线上链路。
 - 补检默认关闭（`AGENTIC_RETRIEVAL=false`）：20 题评测里 35% 的题触发补检，命中率没有提升，每题多花 5–10 秒。图结构保留，换数据集后可用 `--agentic` 重新评估。
 
@@ -71,11 +76,6 @@ START → rewrite → retrieve → grade ─┬─ 精排分够高 ────�
 
 在 `.env` 填入 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` 即开启，不填则完全不加载。每次问答是一条 trace（按对话聚合成 session），图里每个节点是一个 span，生成和 Embedding 调用通过 Langfuse 的 OpenAI 封装自动记录模型、token 和耗时，并挂在所在节点下。处理个人文档时可设 `LANGFUSE_CAPTURE_CONTENT=false`，只上报结构、耗时和 token，不上报问题、资料和回答原文。
 
-- **API 与入库解耦**：上传只负责落盘、按内容 sha256 去重、创建任务；解析等重活在 Worker 里跑，API 始终秒回。
-- **入库流水线**按阶段执行（校验 → 解析 → 切块 → 向量化 → 写索引），每个阶段带权重，前端看到的是统一的 0–100% 进度和当前阶段。
-- **协作式取消**：排队中的任务直接撤销；运行中的任务在下一次上报进度时检测到取消标记并退出，同时清理已写入的向量，不留脏数据。
-- **每个知识库一个 Qdrant collection**，同时存稠密向量和稀疏向量，检索时由 Qdrant 服务端做 RRF 融合，不再需要自己维护 BM25 索引。
-
 ## 技术选型
 
 | 模块 | 选择 | 理由 |
@@ -84,8 +84,8 @@ START → rewrite → retrieve → grade ─┬─ 精排分够高 ────�
 | 数据库 | PostgreSQL 16 + SQLAlchemy 2（async）+ Alembic | JSONB 存入库配置和统计；迁移可回滚，CI 中校验模型与迁移一致 |
 | 任务队列 | Celery + Redis | 重试、撤销、`acks_late` 防丢任务；跑在 Linux 容器里 |
 | 向量库 | Qdrant | 原生混合检索（dense + sparse + RRF）、payload 过滤、多向量（为视觉检索预留） |
-| 文档解析 | PyMuPDF4LLM + Docling 按页路由 | PyMuPDF4LLM 每页 < 0.5 秒，规整表格也能切对；Docling 的表格结构识别更准但 CPU 上每页数秒，只用在 PyMuPDF 容易切错的复杂表格、无框线报表和扫描页。第一版把所有表格页和多栏页都交给 Docling，评测集 553 页路由了 341 页、入库 2.5 小时；按合并单元格判定复杂度后降到 134 页。模型本地离线加载 |
-| 模型 | 生成 deepseek-v4-flash、VLM qwen3.5-35b-a3b、Embedding jina-embeddings-v3、Rerank gte-rerank-v2 | 通过 OpenAI 兼容网关调用，按性价比选择，全部可在 `.env` 中替换 |
+| 文档解析 | MinerU 4.4（本机服务，basic 档 ONNX 模型） | 金融文档的难点在表格：先用 PyMuPDF4LLM + Docling 按页路由做了第一版（553 页入库 2.5 小时，宽表仍会串列），换成 MinerU 后同一评测集 Hit@8 从 75% 到 85%；basic 档用 DirectML 在 Intel 核显上推理，比 CPU 快约 3 倍、结果一致。跑在宿主机而不是容器里，是为了用上本机显卡 |
+| 模型 | 生成 deepseek-v4-flash（关闭思考）、VLM qwen3.5-35b-a3b、Embedding jina-embeddings-v3、Rerank gte-rerank-v2、裁判 gpt-4.1-mini | 通过 OpenAI 兼容网关调用，按性价比选择，全部可在 `.env` 中替换。生成模型默认思考会让首字延迟到 20 秒以上，关闭后约 6 秒；精排另测过 qwen3-reranker-8b（Hit@1 +5%，但精排耗时 2.6s → 6.0s） |
 | 编排 | LangGraph | 问答是带条件分支和循环的多步流程（按精排分决定是否改写补检），用状态图表达比手写 if/while 清楚，节点可单测、可流式输出 |
 | 观测 | Langfuse（OpenTelemetry） | 开源、可自托管；每次问答的节点耗时、模型 token 与成本可追踪；支持只上报元数据保护隐私 |
 | 前端 | Vue 3 + TypeScript + Vite + Element Plus + Pinia | 组合式 API + 类型检查；管理后台类组件齐全 |
@@ -101,14 +101,14 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Docling 模型需预先下载到 `data/models/docling`（约 760 MB，Worker 容器只读挂载、离线加载）：
+PDF 默认用本机 MinerU 解析（`PDF_PARSER=mineru`）。Windows 上把 MinerU 装进 `data/mineru-venv`、basic 档模型放到 `data/models/mineru`，`start.bat` 会自动在 8010 端口启动 `mineru-api`（`MINERU_DEVICE=gpu` 用 DirectML，没有可用显卡时设为 `cpu`）；容器通过 `host.docker.internal:8010` 访问。MinerU 不可用时自动退回 PyMuPDF4LLM，入库统计里会注明。
+
+可选的 Docling 对照组需要 `INSTALL_DOCLING=true` 重新构建 Worker 镜像，并把模型下载到 `data/models/docling`（约 760 MB，只读挂载、离线加载）：
 
 ```bash
 pip install docling
 docling-tools models download -o data/models/docling layout tableformer picture_classifier rapidocr
 ```
-
-没有下载模型时，PDF 会全部走 PyMuPDF4LLM，入库统计里会注明 "Docling 不可用"。
 
 打开 <http://localhost:8080>，用 `.env` 里的 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 登录。
 
@@ -172,6 +172,9 @@ uv run pytest -q        # SQLite + 进程内 Qdrant + 假模型，不依赖外�
 | POST | `/api/documents/{id}/versions` | 上传新版本（增量更新，完成后切换） |
 | POST | `/api/documents/{id}/reingest` | 重新入库（失败、取消后重试或更换配置；未变切片复用向量） |
 | DELETE | `/api/documents/{id}` | 删除文档及其向量 |
+| GET | `/api/documents/{id}/file` | 下载 / 预览原文件 |
+| GET | `/api/documents/{id}/chunks` | 切片列表（只返回线上版本，切片查看器用） |
+| GET | `/api/chunks/{id}`、`/api/chunks/{id}/image` | 单个切片详情、切片对应的原图（图表 / 坏表截图） |
 | GET | `/api/jobs/{id}` | 入库任务进度 |
 | POST | `/api/jobs/{id}/cancel` | 取消入库任务 |
 | GET / POST | `/api/knowledge-bases/{id}/conversations` | 对话列表 / 新建对话 |
@@ -189,11 +192,11 @@ backend/
     core/           配置、安全
     db/             数据库会话
     models/         ORM 模型
-    ingest/         文档解析、父子块切分
+    ingest/         文档解析（MinerU 客户端与结构转换、PyMuPDF / Docling 路由）、父子块切分
     services/       模型客户端、稀疏向量、Qdrant 封装、检索、问答图（LangGraph）、链路追踪、文件存储
     worker/         Celery 应用、流水线框架与各入库阶段
   evaluation/       评测集生成（prepare）与评测、对比报告（run）
-  alembic/          数据库迁移
+  alembic/          数据库迁移（含切片版本化）
   tests/            API 与流水线测试
 frontend/
   src/api           axios 封装与接口类型
@@ -203,45 +206,75 @@ docker-compose.yml
 
 ## 评测
 
-20 道题：ViDoRe V3 金融子集 10 道英文题（美国银行 2024 年 10-K 全本 305 页）+ FinRAGBench-V 10 道中文题（10 份年报 / 研报，各取答案页前后 12 页）。题型覆盖表格计算、表格比较、图表抽取、图表计算和文本问答。
+### 数据集
 
-评测全程走真实 API（入库 → 检索 → 流式问答），所以测到的就是前端用户看到的效果。
+| 评测集 | 用途 | 题目 | 文档 |
+| --- | --- | --- | --- |
+| `finrag20` 开发集 | 每次改动都跑，用来定位问题、做消融 | ViDoRe V3 金融子集 10 道英文题 + FinRAGBench-V 10 道中文题 | 美国银行 2024 年 10-K 全本（305 页）+ 10 份年报 / 研报（各取答案页前后 12 页），共 553 页 |
+| `finrag50` 保留集 | 只在最后验收时跑一次，不据此调参 | ViDoRe V3 25 道（美国银行未用过的题 + 摩根士丹利 10-K）+ FinRAGBench-V 25 道（18 份开发集没用过的报告） | 题目、文档都不与开发集重叠，`prepare.py` 生成时会校验 |
+
+开发集被反复用来找问题和调参，分数会偏乐观；对外报告以保留集为准。题型覆盖表格计算、表格比较、图表抽取、图表计算和文本问答，中文报告里有扫描件、文字层乱码的 PDF 和跨页宽表。
+
+### 怎么评
+
+评测全程走真实 API（上传 → 入库 → 检索 → 流式问答），测到的就是前端用户看到的效果，检索参数用请求参数切换，不用重新入库。
+
+- **检索**：Hit@1 / 3 / 8（前 k 条里有标准页：文件 + 页码）、MRR、精排前召回（30 条候选里有没有标准页，用来区分"没召回"和"排错了"）。
+- **答案**：裁判模型按 SimpleQA / CRAG 的四分类判 正确 / 部分正确 / 错误 / 未回答，汇总成准确率、答错率、未答率和 CRAG 得分（1 / 0.5 / −1 / 0，答错比不答扣分更重）。裁判先为每道题生成固定的验收要点再逐条核对（RubricBench 的做法），投 3 票取中位数压低单次打分的波动。
+- **忠实度**：参考 RAGAS Faithfulness，把回答拆成陈述逐条核对是否有检索资料支撑。
+- **成本与延迟**：检索 / 精排 / 首字 / 总耗时，入库各阶段耗时、VLM 和上下文调用次数、复用的向量数。
+- 参考答案有误的题（如算式自相矛盾、漏了答案项）逐题核对后在 `REFERENCE_FIXES` 里修正并写明原因，原答案保留在 `answer_original`。
 
 ```bash
-# 评测集放在 data/eval/finrag20/（questions.json + docs/*.pdf），由 evaluation/prepare.py 从原始数据集生成
-# 1. 入库：每种入库配置建一个知识库，只需做一次
-docker compose exec backend python -m evaluation.run ingest --kb eval-auto --parser auto
-docker compose exec backend python -m evaluation.run ingest --kb eval-fast --parser fast   # 不用 Docling 的对照组
+# 评测集放在 data/eval/<评测集>/（questions.json + docs/*.pdf），由 evaluation/prepare.py 从原始数据集生成
+# 1. 入库：每种入库配置建一个知识库；代码改了解析 / 切块后用 --reingest 增量更新
+docker compose exec backend python -m evaluation.run ingest --kb eval-v3 --parser mineru
+docker compose exec backend python -m evaluation.run ingest --kb eval-v3 --parser mineru --reingest
 
-# 2. 评测：检索配置用参数切换，不用重新入库
-docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid-rerank
-docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-hybrid --no-rerank
-docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-dense --mode dense --no-rerank
-docker compose exec backend python -m evaluation.run run --kb eval-auto --tag auto-agentic --agentic   # 自适应补检默认关闭
-docker compose exec backend python -m evaluation.run run --kb eval-fast --tag fast-hybrid-rerank
+# 2. 评测：检索配置用参数切换
+docker compose exec backend python -m evaluation.run run --kb eval-v3 --tag v5-gte
+docker compose exec backend python -m evaluation.run run --kb eval-v3 --tag v5-qwen8b --rerank-model qwen3-reranker-8b
+docker compose exec backend python -m evaluation.run run --kb eval-v3 --tag v5-dense --mode dense --no-rerank --no-answer
+#   其他消融：--no-dedupe（不按父块去重）、--candidates 50、--agentic（自适应补检）、--context-notes
 
-# 3. 汇总：生成 data/eval/results/compare.md（裁判规则升级后先 rejudge 给旧结果重新打分）
-docker compose exec backend python -m evaluation.run rejudge
+# 3. 汇总：生成 results/compare.md（总表、按题型、入库开销）
+docker compose exec backend python -m evaluation.run keypoints   # 生成验收要点（只需一次）
+docker compose exec backend python -m evaluation.run rejudge     # 裁判规则升级后给旧结果重新打分
 docker compose exec backend python -m evaluation.run compare
+
+# 保留集：所有子命令加 --data，结果单独写到 results/finrag50/
+docker compose exec backend python -m evaluation.run --data /data/eval/finrag50 ingest --kb eval-50 --parser mineru
 ```
 
-| 指标 | 含义 |
-| --- | --- |
-| Hit@1 / 3 / 8 | 前 k 条检索结果中包含标准页（文件 + 页码）的题目比例 |
-| Hit@8±1 | 允许 1 页偏差（FinRAGBench 的页码来自截图编号，个别与 PDF 页码差 1） |
-| MRR | 首个命中结果排名倒数的平均 |
-| 补检率 | 精排分偏低、触发自适应补检的题目比例 |
-| 答案准确率 / 平均分 | 裁判模型（`JUDGE_MODEL`）对照参考答案打 0 / 1 / 2 分，准确率为 2 分占比 |
-| 引用命中 | 回答附带的引用里是否包含标准页 |
-| 检索 / 重排 / 首字 / 总耗时 | 毫秒，取 20 题平均 |
-
 `--no-answer` 只测检索（不调用生成和裁判模型，几乎零成本）；`--limit 3` 先跑 3 题试通流程。
+
+### 结果（开发集 20 题）
+
+所有版本都用当前裁判（v7）重新打分，数字可直接比较。
+
+| 版本 | 主要改动 | Hit@1 | Hit@8 | MRR | 准确率 | CRAG 得分 | 首字 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| v1 | PyMuPDF4LLM + Docling 按页路由，生成模型默认思考 | 60% | 75% | 0.65 | 40% | 33% | 24.6s |
+| v1-nothink | 关闭生成模型思考 | 60% | 75% | 0.66 | 40% | 30% | 7.4s |
+| v2 | 换 MinerU 解析（合并单元格展开、跨页续表拼接） | 65% | 85% | 0.72 | 50% | 25% | 5.6s |
+| v3 | 多行表头合并，回答时回看原图，上下文增强（表格父块），乱码页走 OCR，精排后父块去重 | 70% | 85% | 0.75 | 55% | 35% | 6.0s |
+| v4 | 表名 / 注释绑定到表格，坏表改由 VLM 转写，英文题用英文答 | 75% | 85% | 0.80 | 65% | 55% | 8.6s |
+| **v5** | 生成时不再附上下文说明（它会以偏概全） | **75%** | **85%** | **0.80** | **70%** | **57%** | 11.5s |
+| v5 + qwen3-reranker-8b | 只换精排模型 | 80% | 95% | 0.86 | 70% | 53% | 12.4s |
+
+- 中文表格题准确率 33% → 100%，英文 10-K 题 40% → 50%（换 8B 精排后 60%）。最终版忠实度 100%，答错率 15%。
+- 入库：553 页从 2.5 小时（Docling 路由 341 页）降到 40 分钟（MinerU）；改了切块逻辑后增量重新入库 5 分钟，4396 个子块里 3423 个直接复用旧向量。
+- 首字时间包含检索、精排和回答前的原图回看：v5 平均检索 2.8s、精排 2.6s、回看原图 2.0s（20 题中 8 题触发），其余是生成模型的首字延迟（经网关，波动较大）。
+- 剩余错误：10-K 长文档的表格页检索漏（3 题）、图表数值读错、无标题图表把模型带偏。
+
+保留集结果跑完后补在这里。
 
 ## 路线图
 
 - [x] **M1 骨架**：认证、知识库与文档管理、可取消的异步入库任务、前端管理页、CI、Docker Compose
 - [x] **M2 完整可用版**：多格式解析、图片过滤与描述缓存、父子块、混合检索 + Rerank、流式问答带引用、问答页
-- [ ] **M3 优化与评测**（已完成：20 题评测与消融开关、LangGraph 自适应检索、Langfuse 追踪）：视觉检索（页面截图多向量）、MinerU 接入与解析器对比、LangGraph 自适应检索、Langfuse 追踪；在 ViDoRe V3 金融子集 + FinRAGBench-V 中文子集（约 20 题）上量化各项改动
+- [x] **M3 优化与评测**：MinerU 解析与 PyMuPDF / Docling 对比、表格 / 图表专项处理、上下文增强、切片级增量更新、LangGraph 问答图与自适应补检（评测后默认关闭）、Langfuse 追踪、20 题开发集 + 50 题保留集评测
+- [ ] **后续**：视觉检索（页面截图多向量，补长文档表格页的漏检）、无标题图表的归属识别、权限与多用户
 
 ## 数据与隐私
 

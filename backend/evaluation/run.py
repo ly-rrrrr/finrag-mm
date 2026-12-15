@@ -1,4 +1,4 @@
-"""20 题评测：通过真实 API 入库与问答，计算检索命中率并用大模型裁判打分。
+"""评测（默认 finrag20 开发集，--data 指定其他评测集）：通过真实 API 入库与问答，计算检索命中率并用大模型裁判打分。
 
 在后端容器里运行（容器已挂载 ./data/eval 到 /data/eval）：
 
@@ -873,11 +873,14 @@ def cmd_compare(args) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="FinRAG-MM 20 题评测")
-    ap.add_argument("--data", type=Path, default=DATA)
+    ap = argparse.ArgumentParser(description="FinRAG-MM 评测")
+    ap.add_argument("--data", type=Path, default=DATA, help="评测集目录（含 questions.json 与 docs/）")
+    # 子命令里也能写 --data；用 SUPPRESS 避免子命令的默认值覆盖写在前面的 --data
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--data", type=Path, default=argparse.SUPPRESS)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("ingest", help="把评测文档上传到指定知识库并等待入库完成")
+    p = sub.add_parser("ingest", parents=[common], help="把评测文档上传到指定知识库并等待入库完成")
     p.add_argument("--kb", required=True)
     p.add_argument("--parser", choices=["auto", "fast", "docling", "mineru"], default="auto")
     p.add_argument("--no-vlm", action="store_true")
@@ -886,7 +889,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_ingest)
 
-    p = sub.add_parser("run", help="检索 + 问答 + 裁判打分")
+    p = sub.add_parser("run", parents=[common], help="检索 + 问答 + 裁判打分")
     p.add_argument("--kb", required=True)
     p.add_argument("--tag", required=True)
     p.add_argument("--mode", choices=["hybrid", "dense", "sparse"], default="hybrid")
@@ -909,30 +912,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int)
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("rejudge", help="用当前裁判重新给已有结果打分（不重新检索和生成）")
+    p = sub.add_parser("rejudge", parents=[common], help="用当前裁判重新给已有结果打分（不重新检索和生成）")
     p.add_argument("tags", nargs="*", help="只处理这些配置；不填则处理全部")
     p.add_argument("--force", action="store_true", help="已经是当前裁判版本的也重新打分")
-    p.add_argument("--data", type=Path, default=DATA)
     p.set_defaults(func=cmd_rejudge)
 
     p = sub.add_parser(
-        "regold", help="修正标准页和参考答案，并重算已有结果的命中率（之后用 rejudge 重新打分）"
+        "regold",
+        parents=[common],
+        help="修正标准页和参考答案，并重算已有结果的命中率（之后用 rejudge 重新打分）",
     )
-    p.add_argument("--data", type=Path, default=DATA)
     p.set_defaults(func=cmd_regold)
 
-    p = sub.add_parser("keypoints", help="为每道题生成验收要点（人工核对后裁判按要点逐条打勾）")
-    p.add_argument("--data", type=Path, default=DATA)
+    p = sub.add_parser(
+        "keypoints", parents=[common], help="为每道题生成验收要点（人工核对后裁判按要点逐条打勾）"
+    )
     p.add_argument("--force", action="store_true", help="已有要点的题也重新生成")
     p.set_defaults(func=cmd_keypoints)
 
-    p = sub.add_parser("compare", help="汇总所有评测结果")
+    p = sub.add_parser("compare", parents=[common], help="汇总所有评测结果")
     p.set_defaults(func=cmd_compare)
     return ap
 
 
+def results_dir(data: Path) -> Path:
+    """默认评测集（finrag20，开发集）的结果放在 results/，其他评测集各放一个子目录，互不混淆。"""
+    base = Path("/data/eval/results")
+    return base if data.resolve() == DATA.resolve() else base / data.name
+
+
 def main() -> None:
+    global RESULTS
     args = build_parser().parse_args()
+    RESULTS = results_dir(args.data)
     args.func(args)
 
 
